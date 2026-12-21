@@ -821,6 +821,23 @@ $("#ot-stop").addEventListener("click", async (ev) => {
   if (!r.ok) { ev.currentTarget.disabled = false; $("#ot-status").textContent = `Остановить не удалось: ${errText(r)}.`; }
 });
 
+// Время операций отдельно без сбоев и со сбоями: от занятия слота до конечного состояния,
+// включая повторы, ожидание вебхука и плановой сверки; подготовка кошельков не входит
+function latencyTable(s) {
+  const groups = [["без сбоев", s.latency_no_fault], ["со сбоями", s.latency_with_fault]];
+  if (!groups.some(([, g]) => g)) return null;
+  const ms = (v) => (v == null ? "—" : `${Math.round(v).toLocaleString("ru-RU")} мс`);
+  const part = (g) => (g && g.count ? `${g.count}: ${ms(g.p50_ms)} / ${ms(g.p95_ms)}` : "—");
+  return el("table", { class: "latency" },
+    el("caption", {}, "Время операций: от отправки до конечного состояния, включая повторы, ожидание вебхука и сверки"),
+    el("thead", {}, el("tr", {},
+      el("th", {}, "Операции"), el("th", { class: "num" }, "Количество"), el("th", { class: "num" }, "p50"), el("th", { class: "num" }, "p95"),
+      el("th", { class: "num" }, "Покупки: шт., p50 / p95"), el("th", { class: "num" }, "Пополнения: шт., p50 / p95"))),
+    el("tbody", {}, groups.map(([name, g]) => el("tr", {},
+      el("td", {}, name), el("td", { class: "num" }, g?.count ?? 0), el("td", { class: "num" }, ms(g?.p50_ms)), el("td", { class: "num" }, ms(g?.p95_ms)),
+      el("td", { class: "num" }, part(g?.purchase)), el("td", { class: "num" }, part(g?.topup))))));
+}
+
 // Длительность в секундах с одной цифрой после запятой: 3,5 с
 const secs = (ms) => (ms == null ? null : `${(ms / 1000).toLocaleString("ru-RU", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} с`);
 
@@ -867,11 +884,12 @@ function renderSummary(st) {
     faultRows.length ? el("table", {},
       el("thead", {}, el("tr", {}, el("th", {}, "Сбой"), el("th", { class: "num" }, stopped ? "Назначено среди отправленных" : "Назначено"), el("th", { class: "num" }, "Фактически"))),
       el("tbody", {}, faultRows.map((k) => el("tr", {}, el("td", {}, FAULT_RU[k] || k), el("td", { class: "num" }, fa[k] ?? "—"), el("td", { class: "num" }, fx[k] ?? "—"))))) : null,
+    latencyTable(s),
     el("p", {}, el("strong", {}, ok ? "Баланс и журнал сошлись. " : "Есть расхождение. "),
       `Баланс ${money(s.balance_cents ?? 0)} при ожидаемом ${money(s.expected_balance_cents ?? 0)}: ${s.balance_ok ? "сошёлся" : "не сошёлся"}, журнал: ${s.ledger_ok ? "сошёлся" : "не сошёлся"}` +
       (s.recovered_late ? `, восстановлено после срока ожидания: ${s.recovered_late}` : "") +
       (faultRows.length ? `, назначенные и фактические сбои ${faultsMatch ? "совпали" : "не совпали"}` : "") +
-      (s.p50_ms != null ? `. Время ответа: p50 ${Math.round(s.p50_ms)} мс, p95 ${Math.round(s.p95_ms)} мс.` : ".")));
+      (s.p50_ms != null ? `. Время операций в целом: p50 ${Math.round(s.p50_ms)} мс, p95 ${Math.round(s.p95_ms)} мс.` : ".")));
 }
 
 // --- Полный список по фильтру ---
