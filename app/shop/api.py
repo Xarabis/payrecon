@@ -169,6 +169,11 @@ async def reconcile(request: Request):
         return JSONResponse({"error": "operator_unavailable", "detail": str(exc)}, status_code=502)
 
 
+@router.get("/reconcile/schedule")
+async def reconcile_schedule(request: Request):
+    return await request.app.state.reconciler.schedule()
+
+
 @router.get("/reconciliations")
 async def reconciliations(request: Request, limit: int = 20):
     return await request.app.state.reconciler.list_runs(limit)
@@ -208,6 +213,82 @@ async def demo_race_setup(request: Request):
     await fund_customer(request.app, cid, 100_00)
     return {"customer_id": cid, "order_ids": [o["id"] for o in orders],
             "balance_cents": (await shop.get_customer(cid))["balance_cents"]}
+
+
+@router.post("/demo/lost-webhook")
+async def demo_lost_webhook(request: Request):
+    """Fresh customer with a $10 top-up confirmed at the operator whose webhook was lost.
+    The next reconciliation (scheduled or manual) recovers it; redeliver then shows that
+    the late webhook does not change the balance."""
+    from app.ids import new_id
+
+    shop, operator = _shop(request), request.app.state.operator
+    cid = new_id("cust_demo")
+    await shop.ensure_customer(cid)
+    topup, _ = await shop.create_topup(cid, 10_00)
+    payment = await operator.create_payment(topup["id"], 10_00)
+    await shop.attach_operator_payment(topup["id"], payment["id"])
+    await operator.complete_payment(payment["id"], "succeeded", "drop")
+    return {"customer_id": cid, "topup_id": topup["id"], "operator_payment_id": payment["id"]}
+
+
+class LoadTestJob(BaseModel):
+    preset: str = "quick"
+
+
+class FaultCheck(BaseModel):
+    fault: str = "drop"
+    ratio: int = 25
+    count: int = 20
+    delay_seconds: int = 10
+
+
+def _job_busy(e) -> JSONResponse:
+    return JSONResponse({"error": "job_running", "job_id": e.job_id}, status_code=409)
+
+
+@router.post("/demo/loadtest/jobs")
+async def start_loadtest_job(body: LoadTestJob, request: Request):
+    from app.shop.demo_jobs import LOADTEST_PRESETS, JobBusy, start_loadtest
+
+    if body.preset not in LOADTEST_PRESETS:
+        return JSONResponse({"error": "invalid_preset", "presets": list(LOADTEST_PRESETS)}, 400)
+    try:
+        job = start_loadtest(request.app, body.preset)
+    except JobBusy as e:
+        return _job_busy(e)
+    return {"job_id": job["job_id"]}
+
+
+@router.get("/demo/loadtest/jobs/{job_id}")
+async def get_loadtest_job(job_id: str, request: Request):
+    job = request.app.state.demo_jobs.get(job_id)
+    if job is None or job["kind"] != "loadtest":
+        return JSONResponse({"error": "job_not_found"}, 404)
+    return job
+
+
+@router.post("/demo/fault-check")
+async def start_fault_check_job(body: FaultCheck, request: Request):
+    from app.shop.demo_jobs import JobBusy, start_fault_check
+
+    if body.fault not in ("drop", "delay") or body.ratio not in (0, 25, 50, 100) \
+            or not 1 <= body.count <= 100 or not 0 <= body.delay_seconds <= 60:
+        return JSONResponse({"error": "invalid_params", "fault": ["drop", "delay"], "ratio": [0, 25, 50, 100],
+                             "count": "1..100", "delay_seconds": "0..60"}, 400)
+    try:
+        job = start_fault_check(request.app, body.fault, body.ratio, body.count, body.delay_seconds)
+    except JobBusy as e:
+        return _job_busy(e)
+    return {"job_id": job["job_id"]}
+
+
+@router.get("/demo/fault-check/{job_id}")
+async def get_fault_check(job_id: str, request: Request):
+    job = request.app.state.demo_jobs.get(job_id)
+    if job is None or job["kind"] != "fault_check":
+        return JSONResponse({"error": "job_not_found"}, 404)
+    return job
 
 
 @router.post("/demo/reset")

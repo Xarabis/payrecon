@@ -44,3 +44,19 @@
 **Найденный баг.** `test_200_parallel_payments_no_overdraft` при первом запуске упал через 30 с: `QueuePool limit of size 20 overflow 20 reached, connection timed out`. Причина: при отказе по нехватке средств `pay_order` брал из пула второе соединение, чтобы прочитать текущий баланс, не отпустив первое. Когда все 40 соединений заняты запросами, ждущими второе, пул встаёт намертво. Воспроизведение: вернуть в ветку `insufficient_funds` вызов `self.get_customer(...)` и запустить этот тест, он падает с той же ошибкой за 31 с. Исправление: вся оплата, включая ошибочные ветки, идёт на одном соединении. Плюс `idle_in_transaction_session_timeout = 30s`, чтобы оборванный посреди транзакции запрос не держал блокировку строки вечно. Деньги при этом баге не терялись (лишних списаний не было), но сервис переставал отвечать под нагрузкой.
 
 **Запуск тестов из чистого клона.** В `pytest.ini` добавлен `pythonpath = .`, поэтому голый `pytest` из корня находит пакет `app`.
+
+## Раунд 3: готовые сценарии демо
+
+Все сценарии работают на новых покупателях (`cust_demo_...`, `cust_lt_...`, `cust_fault_...`), `cust_1` не трогают. Ожидания асинхронные, сервер во время задач отвечает (GET баланса во время замера на 200 и проверки сбоев занял 37 мс).
+
+- `GET /api/reconcile/schedule` → `{interval_seconds, last_run_at, last_trigger, next_run_at|null}`. `next_run_at` равен null, когда планировщик выключен (`interval_seconds = 0`) или сверка идёт прямо сейчас. Интервал по умолчанию теперь 15 с, в compose тоже.
+- `POST /api/demo/lost-webhook` → `{customer_id, topup_id, operator_payment_id}`: заявка на $10 подтверждена у оператора, вебхук потерян (`drop`).
+- `POST /api/demo/loadtest/jobs {preset: "quick"|"extended"}` → `{job_id}`. quick = [1,5,10,25,50], extended = [1,10,25,50,100,200]. Если замер уже идёт, ответ 409 `{error:"job_running", job_id}`.
+  `GET /api/demo/loadtest/jobs/{id}` → `{job_id, kind, status: running|done|failed, started_at, finished_at, preset, levels, levels_done, current_level, results:[{concurrency, requests, p50_ms, p95_ms, max_ms, ok, rejected_insufficient_funds, unexpected_errors, balance_ok, customer_id}], error}`. В `results` попадают только завершённые этапы. `unexpected_errors` считает всё, кроме 200 и 409 `insufficient_funds`.
+- `POST /api/demo/fault-check {fault: "drop"|"delay", ratio: 0|25|50|100, count: 1..100 (по умолчанию 20), delay_seconds: 0..60 (по умолчанию 10)}` → `{job_id}`. Одновременно идёт одна проверка, повторный запуск даёт 409, как у замера.
+  `GET /api/demo/fault-check/{id}` → `{job_id, kind, status, started_at, finished_at, phase, fault, ratio, count, customer_id, confirmed, faulted, via_webhook, recovered_by_reconciliation, late_webhooks_after_reconciliation, balance_changed_by_late, duplicates, balance_ok, balance_cents, reconciliation_run_id, error}`.
+  Ход проверки: `count` пополнений по $1, из них ровно `round(count·ratio/100)` (половина округляется вверх) с потерянным или задержанным уведомлением, сбойные равномерно распределены по пачке. Дальше одна ручная сверка. При `drop` после неё приходят поздние вебхуки по потерянным, при `delay` ждём, пока задержанные доставятся сами. В конце проверяются баланс и журнал. `phase` описывает этап по-русски, в конце «Готово».
+  Замер на uvicorn: delay 25% из 20 → 20/5/15/5, 5 поздних, `balance_changed_by_late = 0`, `duplicates = 0`, `balance_ok = true`.
+- Задачи хранятся в памяти процесса: при рестарте пропадают, и у каждого инстанса свои. Для демо этого достаточно, очередью задач это не является.
+
+Тесты (`tests/test_demo_jobs.py`, всего 50): `test_reconcile_schedule`, `test_lost_webhook_scenario`, `test_loadtest_job_quick_and_single_flight`, `test_fault_check_drop_25_percent` (ровно 5 сбоев из 20 → 15/5, 5 поздних, баланс не меняется), `test_fault_check_delay_50_percent`, `test_fault_check_edge_ratios` (0% и 100%), `test_faulted_count_rounding`.

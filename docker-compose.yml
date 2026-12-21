@@ -20,5 +20,5 @@ services:
       TEST_DATABASE_URL: postgresql+asyncpg://postgres:postgres@db:5432/payrecon_test
       SHOP_BASE_URL: http://127.0.0.1:8000
       OPERATOR_BASE_URL: http://127.0.0.1:8000/mock/operator
-      RECONCILE_INTERVAL_SECONDS: "60"
+      RECONCILE_INTERVAL_SECONDS: "15"
     ports: ["8000:8000"]

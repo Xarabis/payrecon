@@ -10,7 +10,7 @@ class Settings(BaseSettings):
     # Shared secret for webhook signatures (HMAC-SHA256 of the raw body).
     webhook_secret: str = "whsec_demo_secret"
     # Background reconciliation period; 0 disables the scheduler.
-    reconcile_interval_seconds: int = 60
+    reconcile_interval_seconds: int = 15
     # Page size when pulling operations from the operator.
     reconcile_page_size: int = 100
     # Default delay for webhook mode "delay".

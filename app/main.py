@@ -13,6 +13,7 @@ from app.mock_operator import api as operator_api
 from app.mock_operator.service import MockOperator
 from app.seed import seed_if_empty
 from app.shop import api as shop_api
+from app.shop.demo_jobs import JobRegistry
 from app.shop.operator_client import OperatorClient
 from app.shop.reconcile import Reconciler
 from app.shop.service import Shop
@@ -43,6 +44,7 @@ def create_app(settings: Settings = default_settings, http_client: httpx.AsyncCl
             default_delay_seconds=settings.webhook_delay_seconds,
         )
         app.state.operator_client = OperatorClient(http, settings.operator_base_url)
+        app.state.demo_jobs = JobRegistry()
         app.state.reconciler = Reconciler(app.state.shop, app.state.operator_client, settings.reconcile_page_size)
         if settings.seed_demo_data:
             await seed_if_empty(app)
@@ -54,6 +56,7 @@ def create_app(settings: Settings = default_settings, http_client: httpx.AsyncCl
         finally:
             if loop_task:
                 loop_task.cancel()
+            app.state.demo_jobs.cancel_all()
             await app.state.operator.shutdown()
             if http_client is None:
                 await http.aclose()

@@ -40,6 +40,8 @@ class Reconciler:
         abandon_after_seconds: int = 15 * 60,
     ):
         self.abandon_after_seconds = abandon_after_seconds
+        self.interval_seconds = 0  # set by loop(); 0 = scheduler off
+        self.next_run_at: datetime | None = None
         self.shop = shop
         self.operator = operator
         self.page_size = page_size
@@ -189,9 +191,24 @@ class Reconciler:
             ).all()
         return [_run_json(r) for r in rows]
 
+    async def schedule(self) -> dict:
+        async with self.shop.engine.connect() as conn:
+            last = (
+                await conn.execute(text("SELECT started_at, trigger FROM reconciliation_runs ORDER BY id DESC LIMIT 1"))
+            ).first()
+        return {
+            "interval_seconds": self.interval_seconds,
+            "last_run_at": last.started_at.isoformat() if last else None,
+            "last_trigger": last.trigger if last else None,
+            "next_run_at": self.next_run_at.isoformat() if self.next_run_at else None,
+        }
+
     async def loop(self, interval: int) -> None:
+        self.interval_seconds = interval
         while True:
+            self.next_run_at = datetime.now(timezone.utc) + timedelta(seconds=interval)
             await asyncio.sleep(interval)
+            self.next_run_at = None  # running now
             try:
                 await self.run("scheduled")
             except Exception:  # keep the scheduler alive; the run row records the error

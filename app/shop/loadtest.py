@@ -49,17 +49,22 @@ async def run_level(app: FastAPI, http: httpx.AsyncClient, base_url: str, concur
 
     start = asyncio.Event()
 
-    async def pay(order_id: str) -> tuple[int, float]:
+    async def pay(order_id: str) -> tuple[str, float]:
         await start.wait()
         t0 = time.perf_counter()
         try:
             r = await http.post(
                 f"{base_url}/api/orders/{order_id}/pay", json={"customer_id": customer_id}, timeout=60
             )
-            code = r.status_code
-        except httpx.HTTPError:
-            code = 0
-        return code, (time.perf_counter() - t0) * 1000
+            if r.status_code == 200:
+                outcome = "ok"
+            elif r.status_code == 409 and r.json().get("error") == "insufficient_funds":
+                outcome = "insufficient_funds"
+            else:
+                outcome = f"http_{r.status_code}"
+        except (httpx.HTTPError, ValueError) as exc:
+            outcome = type(exc).__name__
+        return outcome, (time.perf_counter() - t0) * 1000
 
     tasks = [asyncio.create_task(pay(o)) for o in order_ids]
     await asyncio.sleep(0)  # let every task reach the barrier
@@ -67,13 +72,14 @@ async def run_level(app: FastAPI, http: httpx.AsyncClient, base_url: str, concur
     results = await asyncio.gather(*tasks)
 
     latencies = [ms for _, ms in results]
-    ok = sum(1 for c, _ in results if c == 200)
-    rejected = sum(1 for c, _ in results if c == 409)
+    ok = sum(1 for c, _ in results if c == "ok")
+    rejected = sum(1 for c, _ in results if c == "insufficient_funds")
     errors = len(results) - ok - rejected
     balance = (await shop.get_customer(customer_id))["balance_cents"]
     expected_ok = min(concurrency, affordable)
     return {
         "concurrency": concurrency,
+        "requests": len(results),
         "customer_id": customer_id,
         "p50_ms": _pct(latencies, 50),
         "p95_ms": _pct(latencies, 95),
@@ -81,6 +87,8 @@ async def run_level(app: FastAPI, http: httpx.AsyncClient, base_url: str, concur
         "ok": ok,
         "rejected": rejected,
         "errors": errors,
+        "rejected_insufficient_funds": rejected,
+        "unexpected_errors": errors,
         "expected_ok": expected_ok,
         "balance_cents": balance,
         "balance_ok": balance >= 0 and ok == expected_ok and errors == 0
@@ -88,15 +96,23 @@ async def run_level(app: FastAPI, http: httpx.AsyncClient, base_url: str, concur
     }
 
 
-async def run_loadtest(app: FastAPI, levels: list[int]) -> list[dict]:
+async def run_loadtest(app: FastAPI, levels: list[int], on_level_done=None, on_level_start=None) -> list[dict]:
     if app.state.http_injected:  # tests: in-process transport
         http, own = app.state.http, False
     else:
         http = httpx.AsyncClient(limits=httpx.Limits(max_connections=None, max_keepalive_connections=MAX_LEVEL))
         own = True
     base_url = app.state.settings.shop_base_url.rstrip("/")
+    results = []
     try:
-        return [await run_level(app, http, base_url, lvl) for lvl in levels]
+        for lvl in levels:
+            if on_level_start:
+                on_level_start(lvl)
+            res = await run_level(app, http, base_url, lvl)
+            results.append(res)
+            if on_level_done:
+                on_level_done(res)
+        return results
     finally:
         if own:
             await http.aclose()
