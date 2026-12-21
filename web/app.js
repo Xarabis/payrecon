@@ -586,7 +586,10 @@ function readForm() {
   if (m === "purchases") purchases = intVal("#ot-total");
   else if (m === "topups") topups = intVal("#ot-total");
   else { purchases = intVal("#ot-purchases"); topups = intVal("#ot-topups"); }
+  const pinText = $("#f-pin-delay").value.trim();
+  const pins = m === "mixed" && pinText ? pinText.split(/[\s,;]+/).filter(Boolean).map((x) => (/^\d+$/.test(x) ? Number(x) : NaN)) : [];
   return {
+    ...(pins.length ? { fault_pins: { webhook_delay: pins } } : {}),
     mode: m, purchases, topups, concurrency: intVal("#ot-concurrency"),
     faults: {
       purchase: { transient_before_debit: intVal("#f-transient"), lost_response_after_debit: intVal("#f-lostresp") },
@@ -609,7 +612,9 @@ function localErrors(f) {
   const ts = f.faults.topup.webhook_lost + f.faults.topup.webhook_delay + f.faults.topup.webhook_duplicate;
   if (f.purchases > 0 && ps > 100) e.push(`Сумма процентов сбоев покупок ${ps}% больше 100%.`);
   if (f.topups > 0 && ts > 100) e.push(`Сумма процентов сбоев пополнений ${ts}% больше 100%.`);
-  if (f.topups > 0 && f.faults.topup.webhook_delay > 0 && !(f.faults.topup.delay_seconds >= 1 && f.faults.topup.delay_seconds <= 60)) e.push("Задержка вебхука от 1 до 60 секунд.");
+  const pins = f.fault_pins?.webhook_delay || [];
+  if (pins.some((n) => !Number.isInteger(n) || n < 1)) e.push("Номера покупателей для задержки вебхука: целые числа от 1, через запятую.");
+  if (f.topups > 0 && (f.faults.topup.webhook_delay > 0 || pins.length) && !(f.faults.topup.delay_seconds >= 1 && f.faults.topup.delay_seconds <= 60)) e.push("Задержка вебхука от 1 до 60 секунд.");
   return e;
 }
 
@@ -620,6 +625,7 @@ function syncFormVisibility() {
   $("#ot-f-purchase").hidden = m === "topups";
   $("#ot-f-topup").hidden = m === "purchases";
   $("#ot-chain-hint").hidden = m !== "mixed";
+  $("#ot-pins-wrap").hidden = m !== "mixed";
   const f = readForm();
   $("#ot-total-note").textContent = m === "mixed" && Number.isInteger(f.purchases + f.topups) ? `Всего операций: ${f.purchases + f.topups}` : "";
 }
@@ -687,17 +693,26 @@ const COLS = [
   ["sent", "Отправлены"], ["processing", "В обработке"], ["fault", "Сбой"], ["recovering", "Восстановление"],
   ["done", "Выполнены"], ["not_recovered", "Не восстановлены"], ["rejected", "Штатные отказы"],
 ];
-const CARDS_PER_COL = 8;
+let CARDS_PER_COL = 8;           // в небольших прогонах (до 200 операций) в колонке видны все карточки
 let colOrder = {};              // state -> массив op_id, новые в конце
+// Карточки переиспользуются: перерисовывается только карточка, у которой пришло новое событие
+const cardEls = new Map();      // op_id -> {seq, node}
+// Когда карточка реально появилась в новой колонке на экране: op_id -> {state: время отрисовки, Date.now()}
+const cardMoved = new Map();
+const evInfo = new Map();       // op_id -> {state: {ts: серверное время события, recv: когда браузер его получил}}
+let clockOffset = null;         // {ms: серверные часы минус часы браузера, rtt}
+// События читаются длинным опросом: сервер держит запрос до первого нового события (не дольше 1 с).
+// После ответа с событиями короткая пауза, чтобы большой прогон не превращался в поток запросов по одному событию.
+const EVENTS_WAIT_MS = 1000, EVENTS_GAP_MS = 50;
 
 function resetBoard() {
   for (const k of Object.keys(faultSeen)) delete faultSeen[k];
-  ops.clear(); colOrder = Object.fromEntries(COLS.map(([k]) => [k, []]));
+  ops.clear(); cardEls.clear(); cardMoved.clear(); evInfo.clear(); clockOffset = null; colOrder = Object.fromEntries(COLS.map(([k]) => [k, []]));
   $("#ot-board").replaceChildren(...COLS.map(([k, title]) =>
     el("div", { class: "col c-" + k, "data-col": k }, el("h3", {}, title, el("b", { "data-count": k }, "0")), el("div", { class: "cards" }))));
   $("#ot-summary").hidden = true;
   $("#ot-list").replaceChildren(); $("#ot-list-count").textContent = "";
-  $("#ot-chains").hidden = true; $("#ot-chains-wrap").hidden = true;
+  $("#ot-chains").hidden = true; $("#ot-chains-wrap").hidden = true; $("#ot-timeline-wrap").hidden = true; tl = null;
   $("#ot-chains-list").replaceChildren(); $("#ot-chains-count").textContent = "";
 }
 
@@ -717,9 +732,12 @@ function card(e, fresh) {
     resultText(e) ? el("span", { class: "res" }, resultText(e)) : null);
 }
 
-function applyEvents(events, counters) {
+function applyEvents(events, counters, recvLocal) {
   const touched = new Set();
   for (const e of events) {
+    const info = evInfo.get(e.op_id) || {};
+    if (!(e.state in info)) info[e.state] = { ts: e.ts, recv: recvLocal };
+    evInfo.set(e.op_id, info);
     if (e.state === "fault" && e.fault && e.fault !== "none") (faultSeen[e.fault] ||= new Set()).add(e.op_id);
     const prev = ops.get(e.op_id);
     if (prev && prev.state !== e.state) {
@@ -734,13 +752,35 @@ function applyEvents(events, counters) {
     if (arr.length > 400) arr.splice(0, arr.length - 400);
     touched.add(e.state);
   }
+  const placed = [];
   for (const k of touched) {
     const col = document.querySelector(`[data-col="${k}"] .cards`);
     if (!col) continue;
     const last = (colOrder[k] || []).slice(-CARDS_PER_COL).reverse();
-    const freshIds = new Set(events.map((e) => e.op_id));
-    col.replaceChildren(...last.map((id) => card(ops.get(id), freshIds.has(id))));
+    const nodes = last.map((id) => {
+      const e = ops.get(id);
+      let c = cardEls.get(id);
+      if (!c || c.seq !== e.seq) {            // новое событие: только эту карточку строим заново
+        c = { seq: e.seq, node: card(e, true) };
+        cardEls.set(id, c);
+        placed.push([id, e.state]);
+      }
+      return c.node;
+    });
+    // Меняем детей колонки, только если список действительно изменился
+    const same = nodes.length === col.children.length && nodes.every((n, i) => col.children[i] === n);
+    if (!same) col.replaceChildren(...nodes);
   }
+  // Ушедшие с доски карточки больше не держим
+  if (cardEls.size > COLS.length * CARDS_PER_COL * 4) {
+    const visible = new Set(COLS.flatMap(([k]) => (colOrder[k] || []).slice(-CARDS_PER_COL)));
+    for (const id of cardEls.keys()) if (!visible.has(id)) cardEls.delete(id);
+  }
+  // Время, когда карточка реально видна в новой колонке: после ближайшей отрисовки кадра
+  if (placed.length) requestAnimationFrame(() => {
+    const t = Date.now();
+    for (const [id, st] of placed) { const m = cardMoved.get(id) || {}; if (!(st in m)) m[st] = t; cardMoved.set(id, m); }
+  });
   // Счётчики берём с сервера: он знает про все операции, а не только про пришедшие события
   for (const [k] of COLS) {
     const n = counters?.[k] ?? (colOrder[k] || []).length;
@@ -782,16 +822,26 @@ $("#ot-form").addEventListener("submit", async (ev) => {
   runId = r.data.run_id; cursor = 0;
   runPlan = r.ok ? r.data.plan : null;
   $("#ot-board-wrap").hidden = false;
+  const plannedOps = runPlan?.total ?? (f.purchases + f.topups);
+  CARDS_PER_COL = plannedOps <= 200 ? Infinity : 8;
   resetBoard();
+  document.querySelectorAll("#ot-board .cards").forEach((c) => c.classList.toggle("all", CARDS_PER_COL === Infinity));
   $("#ot-stop").disabled = false;
   const started = Date.now();
   let st = null, misses = 0;
   while (true) {
-    const g = await api("GET", `/api/optest/runs/${enc(runId)}/events?after=${cursor}&limit=1000`);
+    const tReq = Date.now();
+    const g = await api("GET", `/api/optest/runs/${enc(runId)}/events?after=${cursor}&limit=1000&wait_ms=${EVENTS_WAIT_MS}`);
+    const tResp = Date.now();
     if (g.ok) {
       misses = 0;
       st = g.data;
-      if (st.events?.length) applyEvents(st.events, st.counters); else applyEvents([], st.counters);
+      // Сдвиг часов: server_now против середины запроса, берём замер с самым коротким запросом
+      if (st.server_now) {
+        const sample = { ms: parseTs(st.server_now) - (tReq + tResp) / 2, rtt: tResp - tReq };
+        if (!clockOffset || sample.rtt < clockOffset.rtt) clockOffset = sample;
+      }
+      applyEvents(st.events || [], st.counters, tResp);
       cursor = st.next_after ?? (st.events?.length ? st.events[st.events.length - 1].seq : cursor);
       const c = st.counters || {};
       const label = { running: "идёт", stopping: "отправка остановлена, досчитываем отправленные", done: "завершён", stopped: "остановлен", failed: "ошибка" }[st.status] || st.status;
@@ -805,12 +855,13 @@ $("#ot-form").addEventListener("submit", async (ev) => {
       $("#ot-status").textContent = `Сервер перестал отвечать о ходе прогона (${errText(g)}). Результат можно посмотреть позже по списку.`;
       break;
     }
-    if (!st?.has_more) await sleep(500);
+    if (!g.ok) await sleep(500); else if (!st?.has_more && st?.events?.length) await sleep(EVENTS_GAP_MS);
   }
   running = false; updateRunButton();
   $("#ot-stop").disabled = true;
   if (st) renderSummary(st);
   if (st?.summary?.chains_planned) { $("#ot-chains-wrap").hidden = false; loadChains(false); }
+  loadTimeline();
   refresh();
 });
 
@@ -947,6 +998,199 @@ async function loadChains(append) {
 $("#ot-chains-load").addEventListener("click", () => loadChains(false));
 $("#ot-chains-more").addEventListener("click", () => loadChains(true));
 $("#ot-list-more").addEventListener("click", () => loadList(true));
+
+// --- Хронология прогона: запросы в полёте, дорожки покупателей, четыре момента ---
+// Серверное время ISO с микросекундами -> миллисекунды (дробная часть сохраняется)
+function parseTs(iso) {
+  if (!iso) return null;
+  const m = /^(.*T\d\d:\d\d:\d\d)(\.\d+)?(Z|[+-]\d\d:\d\d)$/.exec(iso);
+  if (!m) return Date.parse(iso);
+  return Date.parse(m[1] + m[3]) + (m[2] ? Number(m[2]) * 1000 : 0);
+}
+const SVGNS = "http://www.w3.org/2000/svg";
+function svg(tag, attrs = {}, ...children) {
+  const n = document.createElementNS(SVGNS, tag);
+  for (const [k, v] of Object.entries(attrs)) if (v != null) n.setAttribute(k, v);
+  for (const c of children.flat()) if (c != null) n.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  return n;
+}
+const fmtMs = (v) => (v == null || Number.isNaN(v) ? "—" : Math.round(v).toLocaleString("ru-RU"));
+const custNo = (cid) => { const m = /_(\d+)$/.exec(cid || ""); return m ? Number(m[1]) : null; };
+
+let tl = null;   // {timeline, ops, base, end}
+async function loadTimeline() {
+  if (!runId) return;
+  const t = await api("GET", `/api/optest/runs/${enc(runId)}/timeline?max_points=5000`);
+  if (!t.ok) return;
+  const all = [];
+  for (let off = 0; off < 5000; off += 1000) {
+    const r = await api("GET", `/api/optest/runs/${enc(runId)}/ops?limit=1000&offset=${off}`);
+    if (!r.ok) break;
+    all.push(...(r.data.items || []));
+    if (all.length >= (r.data.total ?? 0)) break;
+  }
+  const base = parseTs(t.data.sending_started_at);
+  let end = 0;
+  for (const s of ["inflight", "waiting_credit", "active_chains"]) for (const p of t.data[s] || []) end = Math.max(end, p.t_ms);
+  for (const o of all) if (o.finished_at) end = Math.max(end, parseTs(o.finished_at) - base);
+  tl = { timeline: t.data, ops: all, base, end: Math.max(end, 1) };
+  $("#ot-timeline-wrap").hidden = false;
+  // По умолчанию в таблице моментов: первый покупатель, закреплённые сбои и первый из второй «пачки»
+  const pins = runPlan?.fault_pins ? Object.values(runPlan.fault_pins).flat() : [];
+  const conc = t.data.concurrency || 1;
+  const chains = runPlan?.chains || 0;
+  const who = [...new Set([1, ...pins, ...(chains > conc ? [conc + 1] : [])])];
+  if (!$("#ot-tl-who").value) $("#ot-tl-who").value = chains ? who.join(", ") : "";
+  renderTimeline();
+}
+
+function tlRange() { const v = Number($("#ot-tl-range").value); return v > 0 ? Math.min(v, tl.end) : tl.end; }
+
+function renderTimeline() {
+  if (!tl) return;
+  const maxT = tlRange();
+  const d = tl.timeline;
+  $("#ot-tl-note").textContent = `Прогон длился ${fmtMs(tl.end)} мс, лимит одновременных запросов ${d.concurrency}, пик в полёте ${d.max_inflight}` + (d.thinned ? " (точки графика прорежены, пики сохранены)" : "");
+  renderInflightChart(d, maxT);
+  renderLanes(maxT);
+  renderMoments();
+}
+
+// Ступенчатый график: n держится до следующего изменения
+function stepPath(points, x, y, maxT) {
+  if (!points?.length) return "";
+  let dd = `M${x(0)},${y(0)}`; let prev = 0;
+  for (const p of points) {
+    if (p.t_ms > maxT) break;
+    dd += `H${x(p.t_ms)}V${y(p.n)}`; prev = p.n;
+  }
+  return dd + `H${x(maxT)}`;
+}
+function valueAt(points, t) { let n = 0; for (const p of points || []) { if (p.t_ms > t) break; n = p.n; } return n; }
+
+const SERIES = [
+  ["inflight", "запросов в полёте", "#111111", null],
+  ["waiting_credit", "пополнений ждут зачисления", "#2563eb", null],
+  ["active_chains", "покупателей внутри цепочки", "#a3a3a3", "4 3"],
+];
+function renderInflightChart(d, maxT) {
+  const W = 1000, H = 220, L = 40, R = 10, T = 10, B = 26;
+  const series = SERIES.filter(([k]) => d[k]);
+  let yMax = d.concurrency || 1;
+  for (const [k] of series) for (const p of d[k]) if (p.t_ms <= maxT) yMax = Math.max(yMax, p.n);
+  const x = (t) => L + (t / maxT) * (W - L - R);
+  const y = (n) => T + (1 - n / yMax) * (H - T - B);
+  const ticks = niceTicks(maxT, 8), yTicks = niceTicks(yMax, 4);
+  const root = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "Запросы в полёте по времени" },
+    yTicks.map((v) => [svg("line", { x1: L, x2: W - R, y1: y(v), y2: y(v), stroke: "#f0f0f0" }), svg("text", { x: L - 6, y: y(v) + 4, "text-anchor": "end", fill: "#737373" }, v)]),
+    ticks.map((v) => svg("text", { x: x(v), y: H - 8, "text-anchor": "middle", fill: "#737373" }, v >= 1000 ? `${(v / 1000).toLocaleString("ru-RU")} с` : `${v} мс`)),
+    svg("line", { x1: L, x2: W - R, y1: y(d.concurrency), y2: y(d.concurrency), stroke: "#b91c1c", "stroke-dasharray": "2 3" }),
+    svg("text", { x: W - R, y: y(d.concurrency) - 4, "text-anchor": "end", fill: "#b91c1c" }, `лимит ${d.concurrency}`),
+    series.map(([k, , color, dash]) => svg("path", { d: stepPath(d[k], x, y, maxT), fill: "none", stroke: color, "stroke-width": 2, "stroke-dasharray": dash })));
+  const cross = svg("line", { y1: T, y2: H - B, stroke: "#d4d4d4", visibility: "hidden" });
+  root.append(cross);
+  const box = $("#ot-tl-chart");
+  const tip = el("div", { class: "tl-tip", hidden: true });
+  box.replaceChildren(root, tip);
+  $("#ot-tl-legend").replaceChildren(...series.map(([, name, color]) => el("span", {}, el("i", { style: `background:${color}` }), name)));
+  root.addEventListener("mousemove", (ev) => {
+    const r = root.getBoundingClientRect();
+    const px = ((ev.clientX - r.left) / r.width) * W;
+    if (px < L || px > W - R) { tip.hidden = true; cross.setAttribute("visibility", "hidden"); return; }
+    const t = ((px - L) / (W - L - R)) * maxT;
+    cross.setAttribute("x1", px); cross.setAttribute("x2", px); cross.setAttribute("visibility", "visible");
+    tip.hidden = false;
+    tip.replaceChildren(el("div", {}, el("strong", {}, `${fmtMs(t)} мс`)), ...series.map(([k, name]) => el("div", {}, `${name}: ${valueAt(d[k], t)}`)));
+    tip.style.left = Math.min(ev.clientX - r.left + 12, r.width - 220) + "px"; tip.style.top = "8px";
+  });
+  root.addEventListener("mouseleave", () => { tip.hidden = true; cross.setAttribute("visibility", "hidden"); });
+}
+function niceTicks(max, n) {
+  const raw = max / n, mag = 10 ** Math.floor(Math.log10(raw || 1));
+  const step = [1, 2, 5, 10].map((k) => k * mag).find((s) => s >= raw) || mag;
+  const out = []; for (let v = 0; v <= max + 1e-9; v += step) out.push(Math.round(v)); return out;
+}
+
+// Дорожки: строка на покупателя (до 60), полосы запросов и ожидание зачисления
+function renderLanes(maxT) {
+  const byCust = new Map();
+  for (const o of tl.ops) { if (!o.customer_id) continue; (byCust.get(o.customer_id) || byCust.set(o.customer_id, []).get(o.customer_id)).push(o); }
+  const box = $("#ot-tl-lanes");
+  if (!byCust.size) { box.replaceChildren(el("p", { class: "muted small" }, "Дорожки есть только в смешанном запуске: там у каждого покупателя свой кошелёк.")); return; }
+  const custs = [...byCust.keys()].sort((a, b) => custNo(a) - custNo(b)).slice(0, 60);
+  const W = 1000, L = 40, R = 10, ROW = 12, T = 4;
+  const H = T + custs.length * ROW + 22;
+  const x = (t) => L + (Math.min(t, maxT) / maxT) * (W - L - R);
+  const rel = (iso) => parseTs(iso) - tl.base;
+  const root = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "Шаги покупателей по времени" });
+  const tip = el("div", { class: "tl-tip", hidden: true });
+  custs.forEach((cid, i) => {
+    const yy = T + i * ROW;
+    root.append(svg("text", { x: L - 6, y: yy + 9, "text-anchor": "end", fill: "#737373" }, custNo(cid)));
+    root.append(svg("line", { x1: L, x2: W - R, y1: yy + ROW / 2, y2: yy + ROW / 2, stroke: "#f5f5f5" }));
+    for (const o of byCust.get(cid)) {
+      const log = o.attempts_log || [];
+      // Ожидание зачисления: от последнего ответа запросов пополнения до конца операции
+      if (o.kind === "topup" && log.length && o.finished_at) {
+        const a = rel(log[log.length - 1].response_at), b = rel(o.finished_at);
+        if (a < maxT && b - a > 1) root.append(svg("line", { x1: x(a), x2: x(b), y1: yy + ROW / 2, y2: yy + ROW / 2, stroke: "#93c5fd", "stroke-width": 2 }));
+      }
+      for (const at of log) {
+        const a = rel(at.sent_at), b = rel(at.response_at ?? o.finished_at);
+        if (a > maxT) continue;
+        const color = o.state === "rejected" && o.kind === "purchase" ? "#a3a3a3" : at.step_request === "pay" ? "#111111" : "#2563eb";
+        const r = svg("rect", { x: x(a), y: yy + 2, width: Math.max(x(b) - x(a), 1.5), height: ROW - 4, rx: 2, fill: color });
+        r.addEventListener("mousemove", (ev) => {
+          const bb = box.getBoundingClientRect();
+          tip.hidden = false;
+          tip.replaceChildren(el("div", {}, el("strong", {}, `покупатель ${custNo(cid)}`), ` · ${STEP_RU[o.step] || o.step}`),
+            el("div", {}, `${o.op_id}, ${at.step_request}: ушёл ${fmtMs(a)} мс, ответ ${fmtMs(b)} мс, HTTP ${at.http_status}`));
+          tip.style.left = Math.min(ev.clientX - bb.left + 12, bb.width - 380) + "px"; tip.style.top = (ev.clientY - bb.top + 12) + "px";
+        });
+        r.addEventListener("mouseleave", () => { tip.hidden = true; });
+        root.append(r);
+      }
+    }
+  });
+  for (const v of niceTicks(maxT, 8)) root.append(svg("text", { x: x(v), y: H - 6, "text-anchor": "middle", fill: "#737373" }, v >= 1000 ? `${(v / 1000).toLocaleString("ru-RU")} с` : `${v} мс`));
+  box.replaceChildren(root, tip);
+  if (byCust.size > 60) box.append(el("p", { class: "muted small" }, `Показаны первые 60 покупателей из ${byCust.size}.`));
+}
+
+// Четыре момента по операциям выбранных покупателей
+function renderMoments() {
+  const want = new Set($("#ot-tl-who").value.split(/[\s,;]+/).filter((x) => /^\d+$/.test(x)).map(Number));
+  const rows = tl.ops.filter((o) => (want.size ? want.has(custNo(o.customer_id)) : true)).slice(0, want.size ? 400 : 20);
+  const off = clockOffset?.ms ?? 0;
+  $("#ot-tl-clock").textContent = clockOffset
+    ? `Часы браузера сдвинуты относительно сервера на ${fmtMs(off)} мс (замер по запросу ${fmtMs(clockOffset.rtt)} мс, точность ±${fmtMs(clockOffset.rtt / 2)} мс).`
+    : "Сервер не прислал своё время, считаем часы браузера и сервера одинаковыми.";
+  const rel = (iso) => (iso ? parseTs(iso) - tl.base : null);
+  const relLocal = (t) => (t == null ? null : t + off - tl.base);
+  const order = { pay_first: 0, pay_second_rejected: 1, topup: 2, pay_second: 3 };
+  rows.sort((a, b) => (custNo(a.customer_id) - custNo(b.customer_id)) || ((order[a.step] ?? 0) - (order[b.step] ?? 0)) || (a.index - b.index));
+  $("#ot-tl-moments").replaceChildren(...rows.map((o) => {
+    const log = o.attempts_log || [];
+    const first = log[0], last = log[log.length - 1];
+    const fin = evInfo.get(o.op_id)?.[o.state];
+    const status = rel(fin?.ts ?? o.finished_at);
+    const recv = relLocal(fin?.recv);
+    const moved = relLocal(cardMoved.get(o.op_id)?.[o.state]);
+    const lag = moved != null && status != null ? moved - status : null;
+    return el("tr", {},
+      el("td", {}, o.customer_id ? `№ ${custNo(o.customer_id)}` : "—"),
+      el("td", {}, (STEP_RU[o.step] || KIND_RU[o.kind] || o.kind) + (o.fault && o.fault !== "none" ? `, ${FAULT_RU[o.fault] || o.fault}` : "") + (log.length > 1 ? `, запросов: ${log.length}` : "")),
+      el("td", { class: "num" }, fmtMs(rel(first?.sent_at))),
+      el("td", { class: "num" }, fmtMs(rel(last?.response_at))),
+      el("td", { class: "num" }, fmtMs(status)),
+      el("td", { class: "num" }, fmtMs(rel(o.db_recorded_at))),
+      el("td", { class: "num" }, fmtMs(recv)),
+      el("td", { class: "num" }, moved == null ? "не показана" : fmtMs(moved)),
+      el("td", { class: "num" + (lag > 1000 ? " slow" : "") }, lag == null ? "—" : `${fmtMs(lag)}`));
+  }));
+}
+$("#ot-tl-range").addEventListener("change", renderTimeline);
+$("#ot-tl-show").addEventListener("click", () => tl && renderMoments());
 
 // --- Технические детали (только чтение) ---
 async function renderTech() {

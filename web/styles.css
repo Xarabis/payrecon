@@ -229,3 +229,15 @@ fieldset.faults input { width: 6rem; }
 .ot-summary h3 { font-size: 14px; margin: 16px 0 6px; }
 .chain-bad { color: #b91c1c; }
 .ot-summary table.latency caption { text-align: left; font-size: 12px; color: var(--muted); padding: 12px 0 4px; }
+
+/* Хронология прогона */
+.ot-timeline { margin-top: 18px; }
+.ot-timeline h3 { font-size: 13px; font-weight: 600; margin: 16px 0 6px; }
+.tl-chart, .tl-lanes { position: relative; }
+.tl-chart svg, .tl-lanes svg { width: 100%; height: auto; display: block; font: 11px system-ui, sans-serif; }
+.tl-legend { display: flex; gap: 16px; font-size: 12px; color: var(--muted); }
+.tl-legend i { display: inline-block; width: 14px; height: 2px; vertical-align: middle; margin-right: 6px; }
+.tl-tip { position: absolute; pointer-events: none; background: #fff; border: 1px solid var(--line); border-radius: 4px; padding: 4px 8px; font-size: 12px; white-space: nowrap; box-shadow: 0 1px 4px rgba(0,0,0,.08); }
+.tl-moments td, .tl-moments th { font-variant-numeric: tabular-nums; }
+.tl-moments .slow { color: #b91c1c; }
+.cards.all { max-height: 420px; overflow-y: auto; }

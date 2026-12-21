@@ -106,6 +106,7 @@
           <label>Задержка вебхука <input id="f-wdelay" type="number" min="0" max="100" step="1" value="10"></label>
           <label>Задержка, с <input id="f-wdelay-s" type="number" min="1" max="60" step="1" value="10"></label>
           <label>Повторная доставка вебхука <input id="f-wdup" type="number" min="0" max="100" step="1" value="10"></label>
+          <label id="ot-pins-wrap" hidden>Задержать вебхук покупателям № <input id="f-pin-delay" type="text" inputmode="numeric" placeholder="например, 2" size="10"></label>
         </fieldset>
       </div>
 
@@ -124,6 +125,38 @@
       <p class="muted small">На доске последние карточки каждой колонки. Полный список ниже, по фильтру.</p>
 
       <div id="ot-summary" class="ot-summary" hidden></div>
+
+      <details id="ot-timeline-wrap" class="ot-timeline" hidden open>
+        <summary>Хронология прогона</summary>
+        <div class="toolbar">
+          <label>Шкала времени
+            <select id="ot-tl-range">
+              <option value="">весь прогон</option>
+              <option value="1000">первая секунда</option>
+              <option value="2000">первые 2 с</option>
+              <option value="5000">первые 5 с</option>
+            </select>
+          </label>
+          <span id="ot-tl-note" class="muted small"></span>
+        </div>
+        <h3>Запросы в полёте по времени</h3>
+        <div id="ot-tl-legend" class="tl-legend"></div>
+        <div id="ot-tl-chart" class="tl-chart"></div>
+        <h3>Покупатели по времени</h3>
+        <p class="muted small">Строка на покупателя. Тёмная полоса: запрос оплаты ушёл и вернулся. Синяя: запросы пополнения. Бледно-синяя линия: ждём зачисления. Серая: штатный отказ.</p>
+        <div id="ot-tl-lanes" class="tl-lanes"></div>
+        <h3>Четыре момента по операциям</h3>
+        <div class="toolbar">
+          <label>Покупатели № <input id="ot-tl-who" type="text" size="16" placeholder="1, 2, 11"></label>
+          <button type="button" id="ot-tl-show">Показать</button>
+          <span id="ot-tl-clock" class="muted small"></span>
+        </div>
+        <table class="tl-moments">
+          <thead><tr><th>Покупатель</th><th>Шаг</th><th class="num">Запрос ушёл</th><th class="num">Ответ API</th><th class="num">Статус записан</th><th class="num">В базе</th><th class="num">Браузер получил</th><th class="num">Карточка перешла</th><th class="num">Доска отстала</th></tr></thead>
+          <tbody id="ot-tl-moments"></tbody>
+        </table>
+        <p class="muted small">Время в миллисекундах от начала отправки. «Статус записан» это момент, когда сервер перевёл операцию в конечное состояние; «Карточка перешла» это кадр, в котором карточка появилась в новой колонке на этой странице, в часах сервера.</p>
+      </details>
 
       <details id="ot-chains-wrap" hidden>
         <summary>Покупатели и их цепочки</summary>
