@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 
-def make_engine(url: str, pool_size: int = 20) -> AsyncEngine:
+def make_engine(url: str, pool_size: int = 20, idle_in_transaction_timeout_ms: int = 30_000) -> AsyncEngine:
     # READ COMMITTED (Postgres default) is enough: every money mutation is a single
     # conditional UPDATE that re-checks its WHERE clause after acquiring the row lock.
     return create_async_engine(
@@ -15,7 +15,7 @@ def make_engine(url: str, pool_size: int = 20) -> AsyncEngine:
         max_overflow=pool_size,
         pool_pre_ping=True,
         # A request killed mid-transaction must not keep row locks forever.
-        connect_args={"server_settings": {"idle_in_transaction_session_timeout": "30000"}},
+        connect_args={"server_settings": {"idle_in_transaction_session_timeout": str(idle_in_transaction_timeout_ms)}},
     )
 
 

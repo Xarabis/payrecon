@@ -12,6 +12,7 @@ number of app instances):
 * balance == sum(ledger) per customer (checked by `check_invariants`).
 """
 
+import json
 import logging
 
 from sqlalchemy import text
@@ -101,6 +102,14 @@ class Shop:
             raise ShopError(400, "invalid_idempotency_key")
         await self.get_customer(customer_id)
         async with self.engine.begin() as conn:
+            if order_id is not None:
+                owned = (
+                    await conn.execute(
+                        text("SELECT 1 FROM orders WHERE id = :o AND customer_id = :c"), {"o": order_id, "c": customer_id}
+                    )
+                ).first()
+                if owned is None:  # unknown, or someone else's: same answer, nothing leaks
+                    raise ShopError(422, "order_not_found")
             row = (
                 await conn.execute(
                     text(
@@ -270,7 +279,7 @@ class Shop:
             ).all()
         return [order_json(r) for r in rows]
 
-    async def pay_order(self, order_id: str, customer_id: str) -> dict:
+    async def pay_order(self, order_id: str, customer_id: str, idempotency_key: str | None = None) -> dict:
         """Pay an order from the internal balance, atomically.
 
         Both statements run in one transaction. Two concurrent payments for different
@@ -284,6 +293,33 @@ class Shop:
         # tests/test_load.py::test_200_parallel_payments_no_overdraft caught exactly that.
         # Leaving the `connect()` block without commit rolls back.
         async with self.engine.connect() as conn:
+            if idempotency_key is not None:
+                # Claim the key first. A concurrent request with the same key blocks here
+                # until the first one commits (then we replay its stored response) or rolls
+                # back (then we proceed). The row is only kept if the payment commits.
+                claimed = (
+                    await conn.execute(
+                        text(
+                            "INSERT INTO payment_requests (customer_id, idempotency_key, order_id, response) "
+                            "VALUES (:c, :k, :o, '{}'::jsonb) ON CONFLICT DO NOTHING RETURNING 1"
+                        ),
+                        {"c": customer_id, "k": idempotency_key, "o": order_id},
+                    )
+                ).first()
+                if claimed is None:
+                    prev = (
+                        await conn.execute(
+                            text(
+                                "SELECT order_id, response FROM payment_requests "
+                                "WHERE customer_id = :c AND idempotency_key = :k"
+                            ),
+                            {"c": customer_id, "k": idempotency_key},
+                        )
+                    ).one()
+                    await conn.rollback()
+                    if prev.order_id != order_id:
+                        raise ShopError(422, "idempotency_key_reused")
+                    return {**prev.response, "replayed": True}
             order = (
                 await conn.execute(
                     text(
@@ -327,9 +363,18 @@ class Shop:
                 ),
                 {"c": customer_id, "a": -order.amount_cents, "b": balance, "ref": order_id},
             )
+            result = {"order": order_json(order), "balance_cents": balance}
+            if idempotency_key is not None:
+                await conn.execute(
+                    text(
+                        "UPDATE payment_requests SET response = CAST(:r AS jsonb) "
+                        "WHERE customer_id = :c AND idempotency_key = :k"
+                    ),
+                    {"r": json.dumps(result), "c": customer_id, "k": idempotency_key},
+                )
             await conn.commit()
         log.info("order %s paid by %s, balance now %s", order_id, customer_id, balance)
-        return {"order": order_json(order), "balance_cents": balance}
+        return {**result, "replayed": False}
 
     # ---------- history & checks ----------
 

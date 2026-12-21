@@ -16,7 +16,12 @@ class Settings(BaseSettings):
     # Default delay for webhook mode "delay".
     webhook_delay_seconds: int = 30
     seed_demo_data: bool = True
+    # Allow X-Fault-Inject on /pay for operations-test customers (cust_op_...) only.
+    allow_fault_injection: bool = True
     db_pool_size: int = 20
+    # Postgres kills sessions idle inside a transaction for longer than this (ms), so a
+    # request that dies mid-transaction cannot hold row locks forever.
+    db_idle_in_transaction_timeout_ms: int = 30_000
 
 
 settings = Settings()

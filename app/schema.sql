@@ -48,6 +48,17 @@ CREATE TABLE IF NOT EXISTS orders (
 );
 CREATE INDEX IF NOT EXISTS orders_customer_idx ON orders (customer_id, created_at);
 
+-- Idempotency records for order payments (Idempotency-Key header on /pay). Written in
+-- the same transaction as the debit, so a key exists only if the payment committed.
+CREATE TABLE IF NOT EXISTS payment_requests (
+    customer_id      text NOT NULL REFERENCES customers(id),
+    idempotency_key  text NOT NULL,
+    order_id         text NOT NULL,
+    response         jsonb NOT NULL,
+    created_at       timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (customer_id, idempotency_key)
+);
+
 -- Append-only journal: every balance change has exactly one row here.
 CREATE TABLE IF NOT EXISTS ledger_entries (
     id                   bigserial PRIMARY KEY,

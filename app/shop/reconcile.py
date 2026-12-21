@@ -40,6 +40,7 @@ class Reconciler:
         abandon_after_seconds: int = 15 * 60,
     ):
         self.abandon_after_seconds = abandon_after_seconds
+        self.sweep_concurrency = 10
         self.interval_seconds = 0  # set by loop(); 0 = scheduler off
         self.next_run_at: datetime | None = None
         self.shop = shop
@@ -49,14 +50,18 @@ class Reconciler:
 
     async def run(self, trigger: str = "manual") -> dict:
         engine = self.shop.engine
-        # Hold the advisory lock on a dedicated connection for the whole run.
-        async with engine.connect() as lock_conn:
+        # Hold the session-level advisory lock on a dedicated AUTOCOMMIT connection. In a
+        # regular connection the lock query would open a transaction that then sits idle
+        # for the whole run; Postgres kills such a session after
+        # idle_in_transaction_session_timeout, silently dropping the lock mid-run
+        # (tests/test_reconcile_long_run.py reproduces that).
+        async with engine.connect() as raw_conn:
+            lock_conn = await raw_conn.execution_options(isolation_level="AUTOCOMMIT")
             await lock_conn.execute(text("SELECT pg_advisory_lock(:k)"), {"k": LOCK_KEY})
             try:
                 return await self._run_locked(trigger)
             finally:
                 await lock_conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": LOCK_KEY})
-                await lock_conn.commit()
 
     async def _run_locked(self, trigger: str) -> dict:
         engine = self.shop.engine
@@ -124,13 +129,20 @@ class Reconciler:
                         )
                     )
                 ).all()
-            for row in pending:
-                p = await self.operator.get_payment(row.operator_payment_id)
-                if p is None:
-                    anomalies.append({"operator_payment_id": row.operator_payment_id, "merchant_ref": row.id,
-                                      "result": "missing_at_operator"})
-                    continue
-                await apply(p)
+            # Look them up in parallel (bounded): under load each request waits in line,
+            # and a sequential sweep made one run take tens of seconds.
+            sweep_sem = asyncio.Semaphore(self.sweep_concurrency)
+
+            async def sweep(row) -> None:
+                async with sweep_sem:
+                    p = await self.operator.get_payment(row.operator_payment_id)
+                    if p is None:
+                        anomalies.append({"operator_payment_id": row.operator_payment_id, "merchant_ref": row.id,
+                                          "result": "missing_at_operator"})
+                        return
+                    await apply(p)
+
+            await asyncio.gather(*[sweep(r) for r in pending])
 
             # 3. top-ups that never got registered at the operator (operator was down
             #    during POST /api/topups and the client never retried) are closed as failed.

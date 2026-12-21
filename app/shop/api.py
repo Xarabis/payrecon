@@ -5,7 +5,7 @@ from urllib.parse import quote
 import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, StrictInt, StrictStr
 from sqlalchemy import text
 
 from app.shop.service import Shop, ShopError
@@ -26,13 +26,17 @@ def _err(e: ShopError) -> JSONResponse:
 
 
 class CreateTopup(BaseModel):
-    customer_id: str = DEMO_CUSTOMER
-    amount_cents: int
-    order_id: str | None = None
+    # Strict: true/false, "100", 10.5 and 1e3 are rejected with 422 instead of coerced.
+    customer_id: StrictStr = DEMO_CUSTOMER
+    amount_cents: StrictInt = Field(gt=0, le=10_000_00)
+    order_id: StrictStr | None = None
 
 
 class PayOrder(BaseModel):
-    customer_id: str = DEMO_CUSTOMER
+    customer_id: StrictStr = DEMO_CUSTOMER
+
+
+FAULTS_PURCHASE = ("transient_before_debit", "lost_response_after_debit")
 
 
 @router.get("/customers/{cid}")
@@ -101,10 +105,30 @@ async def list_orders(request: Request, customer_id: str = DEMO_CUSTOMER):
 
 @router.post("/orders/{order_id}/pay")
 async def pay_order(order_id: str, body: PayOrder, request: Request):
+    """Idempotency-Key header (optional): a retry with the same key returns the stored
+    result of the first successful payment (`"replayed": true`) and never debits twice.
+
+    X-Fault-Inject (operations test only, customers `cust_op_...`):
+    `transient_before_debit` -> 503 before anything happens;
+    `lost_response_after_debit` -> the payment commits, then the response is replaced
+    by 504, as if the network lost it.
+    """
+    shop = _shop(request)
+    key = request.headers.get("Idempotency-Key")
+    inject = request.headers.get("X-Fault-Inject")
+    if inject is not None:
+        if not (request.app.state.settings.allow_fault_injection and body.customer_id.startswith("cust_op_")) \
+                or inject not in FAULTS_PURCHASE:
+            return JSONResponse({"error": "fault_injection_not_allowed"}, status_code=400)
+        if inject == "transient_before_debit":
+            return JSONResponse({"error": "transient_failure", "injected": True}, status_code=503)
     try:
-        return await _shop(request).pay_order(order_id, body.customer_id)
+        result = await shop.pay_order(order_id, body.customer_id, idempotency_key=key)
     except ShopError as e:
         return _err(e)
+    if inject == "lost_response_after_debit" and not result.get("replayed"):
+        return JSONResponse({"error": "response_lost", "injected": True}, status_code=504)
+    return result
 
 
 @router.post("/webhooks/operator")
@@ -289,6 +313,115 @@ async def get_fault_check(job_id: str, request: Request):
     if job is None or job["kind"] != "fault_check":
         return JSONResponse({"error": "job_not_found"}, 404)
     return job
+
+
+# ---------- Operations test ----------
+
+class PurchaseFaultsIn(BaseModel):
+    transient_before_debit: StrictInt = 0
+    lost_response_after_debit: StrictInt = 0
+
+
+class TopupFaultsIn(BaseModel):
+    webhook_lost: StrictInt = 0
+    webhook_delay: StrictInt = 0
+    delay_seconds: StrictInt = 10
+    webhook_duplicate: StrictInt = 0
+
+
+class FaultsIn(BaseModel):
+    purchase: PurchaseFaultsIn = PurchaseFaultsIn()
+    topup: TopupFaultsIn = TopupFaultsIn()
+
+
+class OpTestIn(BaseModel):
+    mode: StrictStr
+    purchases: StrictInt = 0
+    topups: StrictInt = 0
+    concurrency: StrictInt = 10
+    faults: FaultsIn = FaultsIn()
+    initial_balance_cents: StrictInt | None = None
+    recovery_timeout_seconds: StrictInt | None = Field(default=None, ge=1, le=600)
+    seed: StrictInt = 1
+
+
+def _optest(request: Request):
+    return request.app.state.optest
+
+
+@router.post("/optest/plan")
+async def optest_plan(body: OpTestIn, request: Request):
+    plan, reasons = _optest(request).plan(body.model_dump())
+    if reasons:
+        return JSONResponse({"error": "invalid_plan", "reasons": reasons}, status_code=400)
+    return plan
+
+
+@router.post("/optest/runs")
+async def optest_start(body: OpTestIn, request: Request):
+    from app.shop.optest import RunBusy
+
+    try:
+        run = _optest(request).start(body.model_dump())
+    except RunBusy as e:
+        return JSONResponse({"error": "run_active", "run_id": e.run_id}, status_code=409)
+    except ValueError as e:
+        return JSONResponse({"error": "invalid_plan", "reasons": e.args[0]}, status_code=400)
+    return {"run_id": run.run_id, "plan": run.plan}
+
+
+def _run_or_404(request: Request, run_id: str):
+    run = _optest(request).get(run_id)
+    if run is None:
+        return None, JSONResponse({"error": "run_not_found"}, status_code=404)
+    return run, None
+
+
+@router.get("/optest/runs/{run_id}")
+async def optest_get(run_id: str, request: Request):
+    run, err = _run_or_404(request, run_id)
+    return err or run.view()
+
+
+@router.post("/optest/runs/{run_id}/stop")
+async def optest_stop(run_id: str, request: Request):
+    """New operations are no longer sent; those already sent are still followed to the end."""
+    run, err = _run_or_404(request, run_id)
+    if err:
+        return err
+    if run.status == "running":
+        run.stop_requested = True
+        run.status = "stopping"
+    return {"run_id": run.run_id, "status": run.status}
+
+
+@router.get("/optest/runs/{run_id}/events")
+async def optest_events(run_id: str, request: Request, after: int = 0, limit: int = 500):
+    from app.shop.optest import EVENTS_PAGE_MAX
+
+    run, err = _run_or_404(request, run_id)
+    if err:
+        return err
+    limit = max(1, min(limit, EVENTS_PAGE_MAX))
+    # seq starts at 1 and events are appended in seq order, so seq N is at index N-1.
+    events = run.events[max(0, after): max(0, after) + limit]
+    return {"run_id": run.run_id, "events": events, "next_after": events[-1]["seq"] if events else after,
+            "has_more": len(run.events) > max(0, after) + len(events),
+            "status": run.status, "phase": run.phase, "counters": run.counters(), "summary": run.summary()}
+
+
+@router.get("/optest/runs/{run_id}/ops")
+async def optest_ops(run_id: str, request: Request, state: str | None = None, kind: str | None = None,
+                     fault: str | None = None, limit: int = 100, offset: int = 0):
+    run, err = _run_or_404(request, run_id)
+    if err:
+        return err
+    items = [o for o in run.ops.values()
+             if (state is None or o["state"] == state) and (kind is None or o["kind"] == kind)
+             and (fault is None or (o["fault"] or "none") == fault)]
+    limit = max(1, min(limit, 1000))
+    offset = max(0, offset)
+    return {"total": len(items), "items": items[offset: offset + limit]}
 
 
 @router.post("/demo/reset")

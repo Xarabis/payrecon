@@ -5,6 +5,9 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.config import Settings, settings as default_settings
@@ -15,6 +18,7 @@ from app.seed import seed_if_empty
 from app.shop import api as shop_api
 from app.shop.demo_jobs import JobRegistry
 from app.shop.operator_client import OperatorClient
+from app.shop.optest import OpTestManager
 from app.shop.reconcile import Reconciler
 from app.shop.service import Shop
 
@@ -28,7 +32,7 @@ def create_app(settings: Settings = default_settings, http_client: httpx.AsyncCl
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        engine = make_engine(settings.database_url, settings.db_pool_size)
+        engine = make_engine(settings.database_url, settings.db_pool_size, settings.db_idle_in_transaction_timeout_ms)
         await apply_schema(engine)
         http = http_client or httpx.AsyncClient()
         app.state.settings = settings
@@ -45,11 +49,13 @@ def create_app(settings: Settings = default_settings, http_client: httpx.AsyncCl
         )
         app.state.operator_client = OperatorClient(http, settings.operator_base_url)
         app.state.demo_jobs = JobRegistry()
+        app.state.optest = OpTestManager(app)
         app.state.reconciler = Reconciler(app.state.shop, app.state.operator_client, settings.reconcile_page_size)
         if settings.seed_demo_data:
             await seed_if_empty(app)
         loop_task = None
         if settings.reconcile_interval_seconds > 0:
+            app.state.reconciler.interval_seconds = settings.reconcile_interval_seconds
             loop_task = asyncio.create_task(app.state.reconciler.loop(settings.reconcile_interval_seconds))
         try:
             yield
@@ -57,12 +63,17 @@ def create_app(settings: Settings = default_settings, http_client: httpx.AsyncCl
             if loop_task:
                 loop_task.cancel()
             app.state.demo_jobs.cancel_all()
+            app.state.optest.cancel_all()
             await app.state.operator.shutdown()
             if http_client is None:
                 await http.aclose()
             await engine.dispose()
 
     app = FastAPI(title="payrecon", lifespan=lifespan)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request, exc: RequestValidationError):
+        return JSONResponse({"error": "validation_error", "detail": jsonable_encoder(exc.errors())}, status_code=422)
     app.include_router(shop_api.router)
     app.include_router(operator_api.router)
 

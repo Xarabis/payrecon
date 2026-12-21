@@ -22,7 +22,7 @@ async def reset_and_seed(app: FastAPI, initial_balance_cents: int = 100_00) -> N
     async with app.state.engine.begin() as conn:
         await conn.execute(
             text(
-                "TRUNCATE ledger_entries, webhook_events, reconciliation_runs, orders, topups, customers, "
+                "TRUNCATE ledger_entries, payment_requests, webhook_events, reconciliation_runs, orders, topups, customers, "
                 "op_webhook_deliveries, op_payments RESTART IDENTITY CASCADE"
             )
         )
