@@ -45,7 +45,9 @@ CHAIN_ORDER_CENTS = 80_00
 CHAIN_TOPUP_CENTS = 60_00
 CHAIN_STEPS = ("pay_first", "pay_second_rejected", "topup", "pay_second")
 CHAIN_EXPECTED_LEDGER = [-CHAIN_ORDER_CENTS, CHAIN_TOPUP_CENTS, -CHAIN_ORDER_CENTS]
-CHAIN_SETUP_CONCURRENCY = 20
+# Wallets are prepared before sending starts; funding goes through the real top-up flow
+# (operator + signed webhook), this many at a time.
+CHAIN_SETUP_CONCURRENCY = 50
 MAX_TOTAL = 5000
 MAX_CONCURRENCY = 500
 MAX_INITIAL_BALANCE = 10_000_00
@@ -56,7 +58,7 @@ PURCHASE_FAULTS = ("transient_before_debit", "lost_response_after_debit")
 TOPUP_FAULTS = ("webhook_lost", "webhook_delay", "webhook_duplicate")
 WEBHOOK_MODE = {None: "deliver", "webhook_lost": "drop", "webhook_delay": "delay", "webhook_duplicate": "duplicate"}
 FINAL_STATES = ("done", "not_recovered", "rejected")
-CHAIN_STATUSES = ("queued", "setup", "running", "waiting_credit", "done", "stopped", "failed")
+CHAIN_STATUSES = ("queued", "setup", "ready", "running", "waiting_credit", "done", "stopped", "failed")
 STATES = ("sent", "processing", "done", "fault", "recovering", "not_recovered", "rejected")
 
 
@@ -200,6 +202,11 @@ class OpTestRun:
         # Single-wallet modes use one customer; mixed mode gives every chain its own wallet.
         self.customer_id = None if self.mixed else new_id("cust_op")
         self.chains: dict[str, dict] = {}
+        self.wallets_active = 0
+        self.max_wallets_active = 0
+        self.wallets_prepared = 0
+        self.prepare_started_at: str | None = None
+        self.prepare_duration_ms: float | None = None
         self._final_evt: dict[str, asyncio.Event] = {}
         self.events: list[dict] = []
         self.seq = 0
@@ -256,7 +263,8 @@ class OpTestRun:
                 ch[chain["status"]] += 1
             ch["planned"] = self.plan["chains"]
             c["chains"] = ch
-            c["wallets_active"] = sum(1 for x in self.chains.values() if x["status"] in ("running", "waiting_credit"))
+            c["wallets_active"] = self.wallets_active
+            c["wallets_prepared"] = self.wallets_prepared
         return c
 
     def summary(self) -> dict:
@@ -298,6 +306,11 @@ class OpTestRun:
                 "chains_completed": sum(1 for x in self.chains.values() if x["status"] == "done"),
                 "chains_stopped": sum(1 for x in self.chains.values() if x["status"] == "stopped"),
                 "chains_failed": sum(1 for x in self.chains.values() if x["status"] == "failed"),
+                "wallets_prepared": self.wallets_prepared,
+                "prepare_started_at": self.prepare_started_at,
+                "prepare_duration_ms": self.prepare_duration_ms,
+                # Peak number of customers inside their chain at the same moment.
+                "max_wallets_active": self.max_wallets_active,
                 # From the database at the end: balance 0 and ledger exactly -80, +60, -80.
                 "chains_ok": None, "chains_mismatch": None, "chains_mismatch_ids": None,
             })
@@ -402,26 +415,63 @@ class OpTestRun:
                 "ledger_cents": None, "balance_cents": None, "ok": None,
             }
         self.sem = asyncio.Semaphore(plan["concurrency"])
-        self.setup_sem = asyncio.Semaphore(CHAIN_SETUP_CONCURRENCY)
+        await self._prepare_wallets()
         self.phase = "Покупатели проходят цепочку"
         watcher = asyncio.create_task(self._watch())
         self.t_send_start, self.sending_started_at = time.perf_counter(), _now()
         await asyncio.gather(*[self._chain(c) for c in self.chains.values()])
         return watcher
 
-    async def _chain(self, ch: dict) -> None:
-        try:
-            async with self.setup_sem:
+    async def _prepare_wallets(self) -> None:
+        """Create every wallet before the first operation is sent, so all customers start
+        together and only `concurrency` limits them: customers and orders in one batch,
+        then $100 each through the real top-up flow (operator + webhook), in parallel."""
+        chains = list(self.chains.values())
+        self.phase = f"Готовлю кошельки: 0 из {len(chains)}"
+        self.prepare_started_at = _now()
+        t0 = time.perf_counter()
+        cids = [c["customer_id"] for c in chains]
+        async with self.app.state.engine.begin() as conn:
+            await conn.execute(text("INSERT INTO customers (id) SELECT unnest(CAST(:ids AS text[]))"), {"ids": cids})
+            await conn.execute(
+                text(
+                    "INSERT INTO orders (id, customer_id, title, amount_cents, status) "
+                    "SELECT c || s.suffix, c, s.title, :a, 'unpaid' FROM unnest(CAST(:ids AS text[])) AS c "
+                    "CROSS JOIN (VALUES ('_a', 'Первый заказ'), ('_b', 'Второй заказ')) AS s(suffix, title)"
+                ),
+                {"ids": cids, "a": CHAIN_ORDER_CENTS},
+            )
+        for c in chains:
+            c["status"] = "setup"
+        sem = asyncio.Semaphore(CHAIN_SETUP_CONCURRENCY)
+
+        async def fund(ch: dict) -> None:
+            async with sem:
                 if self.stop_requested:
-                    ch["status"] = "stopped"
                     return
-                ch["status"] = "setup"
-                shop = self.app.state.shop
-                await shop.ensure_customer(ch["customer_id"])
-                for oid, title in zip(ch["order_ids"], ("Первый заказ", "Второй заказ")):
-                    await shop.create_order(ch["customer_id"], title, CHAIN_ORDER_CENTS, order_id=oid)
-                await fund_customer(self.app, ch["customer_id"], CHAIN_INITIAL_CENTS)
-            ch["status"] = "running"
+                try:
+                    await fund_customer(self.app, ch["customer_id"], CHAIN_INITIAL_CENTS)
+                except Exception as exc:  # one broken wallet must not sink the other chains
+                    log.exception("wallet %s was not prepared", ch["customer_id"])
+                    ch["status"], ch["reason"] = "failed", f"кошелёк не подготовлен: {type(exc).__name__}"
+                    return
+                ch["status"] = "ready"
+                self.wallets_prepared += 1
+                self.phase = f"Готовлю кошельки: {self.wallets_prepared} из {len(chains)}"
+
+        await asyncio.gather(*[fund(c) for c in chains])
+        self.prepare_duration_ms = round((time.perf_counter() - t0) * 1000, 1)
+
+    async def _chain(self, ch: dict) -> None:
+        if ch["status"] == "failed":  # funding failed during preparation
+            return
+        if ch["status"] != "ready" or self.stop_requested:  # stopped during preparation
+            ch["status"] = "stopped"
+            return
+        ch["status"] = "running"
+        self.wallets_active += 1
+        self.max_wallets_active = max(self.max_wallets_active, self.wallets_active)
+        try:
             a, b = ch["order_ids"]
 
             op = await self._chain_step(ch, "pay_first", "purchase", CHAIN_ORDER_CENTS, a)
@@ -447,6 +497,8 @@ class OpTestRun:
         except Exception as exc:
             log.exception("chain %s crashed", ch["chain_id"])
             ch["status"], ch["reason"] = "failed", f"ошибка раннера: {type(exc).__name__}"
+        finally:
+            self.wallets_active -= 1
 
     def _expect(self, ch: dict, op: dict, state: str) -> bool:
         if op["state"] == state:

@@ -134,7 +134,9 @@ async def test_stop_finishes_sent_ops_and_sends_no_more(client):
     run_id = r.json()["run_id"]
     busy = await client.post("/api/optest/runs", json={"mode": "purchases", "purchases": 1, "concurrency": 1})
     assert busy.status_code == 409 and busy.json()["run_id"] == run_id
-    await asyncio.sleep(0.5)
+    # Mixed mode prepares all wallets first; stop once operations are actually flowing.
+    while (await client.get(f"/api/optest/runs/{run_id}")).json()["counters"]["sent_total"] < 20:
+        await asyncio.sleep(0.05)
     stop = (await client.post(f"/api/optest/runs/{run_id}/stop")).json()
     assert stop["status"] == "stopping"
     run = await _wait(client, run_id)

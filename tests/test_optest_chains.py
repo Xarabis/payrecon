@@ -104,7 +104,8 @@ async def test_stop_chains(client):
     r = await client.post("/api/optest/runs", json={"mode": "mixed", "purchases": 600, "topups": 200,
                                                     "concurrency": 4})
     run_id = r.json()["run_id"]
-    await asyncio.sleep(0.5)
+    while (await client.get(f"/api/optest/runs/{run_id}")).json()["counters"]["sent_total"] < 20:
+        await asyncio.sleep(0.05)
     await client.post(f"/api/optest/runs/{run_id}/stop")
     run = await _wait(client, run_id)
     s, c = run["summary"], run["counters"]
@@ -112,3 +113,53 @@ async def test_stop_chains(client):
     assert c["sent"] == c["processing"] == c["fault"] == c["recovering"] == 0
     assert 0 < s["wallets_used"] < 200 and s["chains_stopped"] > 0 and s["chains_failed"] == 0
     assert s["chains_mismatch"] == 0 and s["balance_ok"] and s["ledger_ok"] and s["double_charges"] == 0
+
+
+async def test_wallets_are_prepared_before_sending_and_all_start_together(client):
+    """All wallets exist and are funded before the first operation; with concurrency equal
+    to the number of customers, (nearly) all of them are inside their chain at once."""
+    r = await client.post("/api/optest/runs", json={"mode": "mixed", "purchases": 180, "topups": 60,
+                                                    "concurrency": 60})
+    run = await _wait(client, r.json()["run_id"])
+    s = run["summary"]
+    assert run["status"] == "done" and s["chains_ok"] == 60, s
+    assert s["wallets_prepared"] == 60 and s["prepare_duration_ms"] > 0
+    assert s["prepare_started_at"] < s["sending_started_at"]
+    assert s["max_wallets_active"] >= 50, s  # not capped by the old 20-at-a-time setup
+    events, _ = await _all_events(client, run["run_id"])
+    assert min(e["ts"] for e in events) >= s["sending_started_at"]
+
+
+async def test_stop_during_wallet_preparation(client):
+    r = await client.post("/api/optest/runs", json={"mode": "mixed", "purchases": 1500, "topups": 500,
+                                                    "concurrency": 10})
+    run_id = r.json()["run_id"]
+    await client.post(f"/api/optest/runs/{run_id}/stop")
+    run = await _wait(client, run_id)
+    s = run["summary"]
+    assert run["status"] == "stopped" and run["counters"]["sent_total"] == 0
+    assert s["wallets_used"] == 0 and s["chains_stopped"] == 500
+    assert s["balance_ok"] and s["ledger_ok"]
+
+
+async def test_one_wallet_failing_to_fund_does_not_sink_the_run(client, monkeypatch):
+    import app.shop.optest as optest
+    real = optest.fund_customer
+    broken = {}
+
+    async def flaky(app, customer_id, amount_cents):
+        if not broken:  # the first wallet to be funded breaks
+            broken["cid"] = customer_id
+            raise RuntimeError("operator unavailable")
+        await real(app, customer_id, amount_cents)
+
+    monkeypatch.setattr(optest, "fund_customer", flaky)
+    r = await client.post("/api/optest/runs", json={"mode": "mixed", "purchases": 15, "topups": 5, "concurrency": 5})
+    run = await _wait(client, r.json()["run_id"])
+    s = run["summary"]
+    assert run["status"] == "done", run
+    assert s["wallets_prepared"] == 4 and s["chains_failed"] == 1 and s["chains_ok"] == 4
+    assert s["chains_mismatch"] == 0 and s["balance_ok"] and s["ledger_ok"]
+    failed = [c for c in (await _chains(client, run["run_id"]))["items"] if c["status"] == "failed"]
+    assert [c["customer_id"] for c in failed] == [broken["cid"]]
+    assert "кошелёк не подготовлен" in failed[0]["reason"]
