@@ -65,7 +65,12 @@ label { font-size: 13px; color: var(--muted); display: inline-flex; flex-directi
 .status.ok { color: var(--ok); }
 .status.err { color: var(--err); }
 .status ul { margin: 4px 0 0; padding-left: 18px; }
-.pending { margin-top: 28px; }
+.topup-status { display: flex; gap: 10px; align-items: flex-start; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line-soft); font-size: 14px; color: var(--text); }
+.topup-status.ok { color: var(--ok); }
+.topup-status.err { color: var(--err); }
+.spinner { flex: none; width: 16px; height: 16px; margin-top: 2px; border: 2px solid var(--line); border-top-color: var(--text); border-radius: 50%; animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 2.4s; } }
 .plain { list-style: none; margin: 0; padding: 0; }
 .plain li { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 0; border-top: 1px solid var(--line-soft); font-size: 14px; }
 .plain li .meta { color: var(--muted); font-size: 12px; display: block; }

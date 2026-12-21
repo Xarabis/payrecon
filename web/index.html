@@ -39,12 +39,8 @@
       </dl>
       <button type="button" id="main-btn" class="primary" disabled>Оплатить</button>
       <p id="sum-note" class="note"></p>
+      <div id="topup-status" class="topup-status" role="status" hidden></div>
       <div id="sum-status" class="status" hidden></div>
-
-      <div id="pending" class="pending" hidden>
-        <h2 class="label">Незавершённые пополнения</h2>
-        <ul id="pending-list" class="plain"></ul>
-      </div>
     </aside>
   </main>
 
@@ -59,7 +55,7 @@
 
     <h2 class="section">Пополнения</h2>
     <table>
-      <thead><tr><th>Создано</th><th class="num">Сумма</th><th>Для заказа</th><th>Статус</th><th>Зачислено</th></tr></thead>
+      <thead><tr><th>Создано</th><th class="num">Сумма</th><th>Для заказа</th><th>Статус</th><th>Зачислено</th><th></th></tr></thead>
       <tbody id="h-topups"></tbody>
     </table>
 
@@ -74,6 +70,19 @@
   <main id="view-demo" class="view page" hidden>
     <h1>Демо для проверяющего</h1>
     <p class="muted">Технические инструменты. Переход сюда и обратно не меняет баланс и выбранный заказ.</p>
+
+    <h2 class="section">Ответ оператора в форме покупателя</h2>
+    <p class="muted small">Что произойдёт, когда покупатель нажмёт «Подтвердить пополнение» на экране оформления. Настройка хранится в этом браузере.</p>
+    <div class="toolbar">
+      <label>Режим
+        <select id="d-checkout-mode">
+          <option value="succeeded:deliver">успех, вебхук сразу (обычный случай)</option>
+          <option value="succeeded:delay">успех, вебхук через 30 с (задержка)</option>
+          <option value="succeeded:drop">успех, вебхук потерян (поможет только сверка)</option>
+          <option value="failed:deliver">отказ оператора</option>
+        </select>
+      </label>
+    </div>
 
     <h2 class="section">1. Платежи: магазин и оператор</h2>
     <p class="muted small">Выберите платёж, затем завершите его у оператора с нужной судьбой вебхука или пришлите вебхук повторно.</p>

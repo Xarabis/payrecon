@@ -67,22 +67,24 @@ const byNewest = (a, b) => (b.created_at || "").localeCompare(a.created_at || ""
 
 // ---------- Состояние ----------
 
+const PROCESSING_AFTER_MS = 6000;   // столько ждём «обычного» подтверждения, дальше показываем «В обработке»
+
 const state = {
   balance: null,
   orders: [],
   topups: [],
   opPayments: new Map(),          // operator_payment_id -> платёж у оператора
   selectedOrderId: sessionStorage.getItem("selectedOrder") || null,
-  busy: false,                    // идёт запрос создания пополнения или оплаты
-  flow: null,                     // {topupId, orderId, phase: "awaiting_credit"|"credited"|"failed"}
+  busy: false,                    // идёт запрос создания заявки или оплаты
   dialog: null,                   // {mode: "amount"|"topup", topup?, orderId?}
+  lastConfirmedId: sessionStorage.getItem("lastConfirmed") || null, // заявка, подтверждённая в этой вкладке
 };
+// Когда покупатель нажал «Подтвердить пополнение» (topup id -> ms), переживает перезагрузку вкладки
+const confirmedAt = JSON.parse(sessionStorage.getItem("confirmedAt") || "{}");
 
 function selectOrder(id) {
   state.selectedOrderId = id;
   sessionStorage.setItem("selectedOrder", id);
-  // Сообщение о прошлой оплате относится к другому заказу
-  if (state.flow && state.flow.orderId !== id) state.flow = null;
   $("#sum-status").hidden = true;
   renderCheckout();
 }
@@ -92,6 +94,36 @@ const selectedOrder = () => state.orders.find((o) => o.id === state.selectedOrde
 const topupOrderMemo = JSON.parse(localStorage.getItem("topupOrder") || "{}");
 const orderOfTopup = (t) => t.order_id || topupOrderMemo[t.id] || null;
 const orderTitle = (id) => state.orders.find((o) => o.id === id)?.title || id;
+
+// Стадия заявки с точки зрения покупателя
+//   draft      — создана, но оператору ещё не отправлена (нет подтверждения)
+//   awaiting   — подтверждена, ждём зачисления (первые секунды)
+//   processing — подтверждена давно, а зачисления всё нет: «В обработке»
+//   credited   — деньги на балансе
+//   failed     — явный отказ
+function topupStage(t) {
+  if (!t) return null;
+  if (t.credited) return "credited";
+  if (t.status === "failed") return "failed";
+  const op = state.opPayments.get(t.operator_payment_id);
+  const sentToOperator = (op && op.status !== "pending") || confirmedAt[t.id];
+  if (!sentToOperator) return "draft";
+  const since = confirmedAt[t.id];
+  return since && Date.now() - since < PROCESSING_AFTER_MS ? "awaiting" : "processing";
+}
+
+// Заявка, статус которой показываем справа: подтверждённая в этой вкладке (если она без заказа
+// или для выбранного заказа), иначе последняя отправленная оператору заявка выбранного заказа
+function focusTopup(o) {
+  const last = state.topups.find((t) => t.id === state.lastConfirmedId);
+  if (last && (!orderOfTopup(last) || orderOfTopup(last) === o?.id)) return last;
+  if (!o) return null;
+  return state.topups.find((t) => orderOfTopup(t) === o.id && topupStage(t) !== "draft") || null;
+}
+
+// Неотправленная заявка этого заказа на нужную сумму: её и продолжаем, а не создаём новую
+const draftFor = (o, cents) =>
+  state.topups.find((t) => orderOfTopup(t) === o.id && t.amount_cents === cents && topupStage(t) === "draft");
 
 // ---------- Загрузка ----------
 
@@ -184,29 +216,39 @@ function renderCheckout() {
   const btn = $("#main-btn");
   const note = $("#sum-note");
   $("#sum-balance").textContent = state.balance === null ? "—" : money(state.balance);
+  delete btn.dataset.action;
   if (!o) {
     $("#sum-title").textContent = "Выберите заказ";
     $("#sum-amount").textContent = $("#sum-due").textContent = "—";
     btn.disabled = true; btn.textContent = "Оплатить"; note.textContent = "";
-    renderPending();
+    renderTopupStatus(null);
     return;
   }
   $("#sum-title").textContent = o.title || o.id;
   $("#sum-amount").textContent = money(o.amount_cents);
   $("#sum-due").textContent = o.status === "paid" ? money(0) : money(o.amount_cents);
 
+  const t = focusTopup(o);
+  const stage = topupStage(t);
   const shortfall = o.amount_cents - (state.balance ?? 0);
-  const waiting = state.flow && state.flow.orderId === o.id && state.flow.phase === "awaiting_credit";
   note.replaceChildren();
   if (o.status === "paid") {
     btn.textContent = "Заказ оплачен"; btn.disabled = true;
-  } else if (waiting) {
-    btn.textContent = "Ждём зачисления…"; btn.disabled = true;
+  } else if (stage === "awaiting" || stage === "processing") {
+    // Деньги уже ушли оператору: второй раз платить не предлагаем
+    btn.textContent = stage === "awaiting" ? "Ожидаем подтверждения…" : "В обработке…";
+    btn.disabled = true;
   } else if (shortfall <= 0) {
     btn.textContent = `Оплатить ${moneyShort(o.amount_cents)}`;
     btn.disabled = state.busy;
     btn.dataset.action = "pay";
     note.textContent = "Спишется с внутреннего баланса.";
+  } else if (stage === "failed" && orderOfTopup(t) === o.id) {
+    btn.textContent = "Попробовать снова";
+    btn.disabled = state.busy;
+    btn.dataset.action = "topup";
+    btn.dataset.amount = String(shortfall);
+    note.append(el("span", { class: "warn" }, `Не хватает ${money(shortfall)}.`), ` Будет создано новое пополнение на ${money(shortfall)}.`);
   } else {
     btn.textContent = `Пополнить на ${moneyShort(shortfall)}`;
     btn.disabled = state.busy;
@@ -214,30 +256,64 @@ function renderCheckout() {
     btn.dataset.amount = String(shortfall);
     note.append(el("span", { class: "warn" }, `Не хватает ${money(shortfall)}.`), " После пополнения заказ останется выбранным.");
   }
-  renderPending();
+  renderTopupStatus(t, o);
+  schedulePoll(t);
 }
 
-// Заявки, которые созданы, но у оператора ещё не оплачены (или оплачены, а магазин не зачислил)
-function pendingTopups() {
-  return state.topups.filter((t) => t.status === "pending" && !t.credited && t.operator_payment_id);
+// Статус заявки под кнопкой: спиннер, пока ждём; итог, когда он есть
+function renderTopupStatus(t, o) {
+  const box = $("#topup-status");
+  const stage = topupStage(t);
+  const show = (kind, spinner, ...text) => {
+    // Не пересобираем блок без изменений, иначе спиннер дёргается при каждом опросе
+    const key = [t.id, stage, kind, text.map((x) => (x instanceof Node ? x.textContent : x)).join("")].join("|");
+    if (!box.hidden && box.dataset.key === key) return;
+    box.dataset.key = key;
+    box.hidden = false;
+    box.className = "topup-status" + (kind ? " " + kind : "");
+    box.replaceChildren(...(spinner ? [el("span", { class: "spinner", "aria-hidden": "true" })] : []), el("span", {}, ...text));
+  };
+  if (!t || stage === "draft") { box.hidden = true; return; }
+  const amount = money(t.amount_cents);
+  if (stage === "awaiting") {
+    show("", true, `Ожидаем подтверждения пополнения на ${amount}…`);
+  } else if (stage === "processing") {
+    show("", true, el("strong", {}, "В обработке. "), `Оплата ${amount} отправлена оператору, ждём подтверждения. Повторно платить не нужно, статус обновится сам.`);
+  } else if (stage === "credited") {
+    // Итог показываем только для заявки, подтверждённой в этой вкладке
+    if (t.id !== state.lastConfirmedId) { box.hidden = true; return; }
+    const tail = o && o.status !== "paid" && orderOfTopup(t) === o.id ? ` Заказ «${o.title}» можно оплатить.` : "";
+    show("ok", false, `Пополнение ${amount} зачислено${t.credited_via === "reconciliation" ? " (восстановлено сверкой)" : ""}.${tail}`);
+  } else if (stage === "failed") {
+    show("err", false, `Оператор отклонил пополнение на ${amount}. Деньги не списаны.`);
+  }
 }
 
-function renderPending() {
-  const items = pendingTopups();
-  $("#pending").hidden = !items.length;
-  $("#pending-list").replaceChildren(...items.map((t) => {
-    const op = state.opPayments.get(t.operator_payment_id);
-    const opPending = !op || op.status === "pending";
-    const forOrder = orderOfTopup(t) ? ` · для «${orderTitle(orderOfTopup(t))}»` : "";
-    const meta = el("span", { class: "meta" },
-      time(t.created_at) + forOrder + (opPending ? "" : " · оплачено у оператора, ждём зачисления"));
-    let action = null;
-    if (opPending) {
-      action = el("button", { type: "button" }, "Продолжить");
-      action.addEventListener("click", () => continueTopup(t));
-    }
-    return el("li", {}, el("span", {}, money(t.amount_cents), meta), action);
-  }));
+// Автопроверка конкретной заявки, пока она ждёт зачисления
+let pollTimer = null, pollingId = null;
+function schedulePoll(t) {
+  const stage = topupStage(t);
+  if (!t || !(stage === "awaiting" || stage === "processing")) {
+    clearTimeout(pollTimer); pollTimer = null; pollingId = null;
+    return;
+  }
+  if (pollingId === t.id && pollTimer) return;
+  pollingId = t.id;
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(() => pollTopup(t.id), POLL_MS);
+}
+
+async function pollTopup(id) {
+  pollTimer = null;
+  const r = await api("GET", `/api/topups/${enc(id)}`);
+  if (r.ok) {
+    const i = state.topups.findIndex((x) => x.id === id);
+    if (i >= 0) state.topups[i] = r.data;
+    // Итог пришёл: перечитываем баланс и заказы
+    if (r.data.credited || r.data.status === "failed") { await refresh(); return; }
+  }
+  if (currentView() === "checkout") renderCheckout(); // «Ожидаем» → «В обработке» по времени
+  else schedulePoll(state.topups.find((x) => x.id === id));
 }
 
 $("#main-btn").addEventListener("click", () => {
@@ -245,7 +321,7 @@ $("#main-btn").addEventListener("click", () => {
   const o = selectedOrder();
   if (!o || btn.disabled) return;
   if (btn.dataset.action === "pay") payOrder(o);
-  else if (btn.dataset.action === "topup") createTopupForOrder(o, Number(btn.dataset.amount));
+  else if (btn.dataset.action === "topup") topupForOrder(o, Number(btn.dataset.amount));
 });
 
 async function payOrder(o) {
@@ -256,8 +332,8 @@ async function payOrder(o) {
   state.busy = false;
   const box = $("#sum-status");
   if (r.ok) {
-    state.flow = null;
     setStatus(box, "ok", `Заказ «${o.title}» оплачен. Списано ${money(o.amount_cents)}, остаток ${money(r.data.balance_cents)}.`);
+    state.lastConfirmedId = null; sessionStorage.removeItem("lastConfirmed");
   } else if (r.data?.error === "insufficient_funds") {
     setStatus(box, "err", `Недостаточно средств: нужно ${money(o.amount_cents)}, доступно ${money(r.data.balance_cents)}.`);
   } else if (r.data?.error === "already_paid") {
@@ -275,8 +351,12 @@ async function createTopup(amountCents, orderId, idemKey) {
   return api("POST", "/api/topups", body, { "Idempotency-Key": idemKey });
 }
 
-async function createTopupForOrder(o, amountCents) {
+async function topupForOrder(o, amountCents) {
   if (state.busy) return;              // второй клик, пока первый запрос в пути
+  $("#sum-status").hidden = true;
+  // Уже есть неотправленная заявка на эту сумму: открываем её, вторую не создаём
+  const draft = draftFor(o, amountCents);
+  if (draft) { openDialog({ mode: "topup", topup: draft, orderId: o.id }); return; }
   state.busy = true; renderCheckout();
   $("#main-btn").textContent = "Создаём заявку…";
   const r = await createTopup(amountCents, o.id, newKey());
@@ -292,10 +372,9 @@ async function createTopupForOrder(o, amountCents) {
   openDialog({ mode: "topup", topup: r.data, orderId: o.id });
 }
 
-function continueTopup(t) {
-  const oid = orderOfTopup(t);
-  if (oid && state.orders.some((o) => o.id === oid)) selectOrder(oid);
-  openDialog({ mode: "topup", topup: t, orderId: oid });
+// «Завершить пополнение» из истории: конкретная неотправленная заявка
+function finishTopup(t) {
+  openDialog({ mode: "topup", topup: t, orderId: orderOfTopup(t) });
 }
 
 // ---------- Форма мок-оператора ----------
@@ -349,61 +428,34 @@ $("#pay-form").addEventListener("submit", async (ev) => {
   }
 
   confirm.textContent = "Подтверждаем…";
-  const r = await api("POST", `/mock/operator/payments/${enc(topup.operator_payment_id)}/complete`,
-    { outcome: "succeeded", webhook: "deliver" });
-  if (!r.ok) {
-    if (r.data?.error === "already_completed" || r.status === 409) {
-      showErr("Этот платёж уже завершён у оператора. Обновите страницу.");
-    } else {
-      showErr(`Оператор не принял подтверждение: ${errText(r)}.`);
-    }
-    return;
-  }
+  const [outcome, webhook] = (localStorage.getItem("checkoutMode") || "succeeded:deliver").split(":");
+  const r = await api("POST", `/mock/operator/payments/${enc(topup.operator_payment_id)}/complete`, { outcome, webhook });
+  // Уже завершённый у оператора платёж второй раз не оплачиваем: просто показываем его статус
+  const alreadyDone = !r.ok && (r.status === 409 || /already|not_pending/.test(r.data?.error || ""));
+  if (!r.ok && !alreadyDone) { showErr(`Оператор не принял подтверждение: ${errText(r)}.`); return; }
+
   dialog.close();
   state.dialog = null;
-  state.flow = { topupId: topup.id, orderId: d.orderId || state.selectedOrderId, amount: topup.amount_cents, phase: "awaiting_credit" };
-  showFlowStatus();
+  confirmedAt[topup.id] ||= Date.now();
+  sessionStorage.setItem("confirmedAt", JSON.stringify(confirmedAt));
+  state.lastConfirmedId = topup.id;
+  sessionStorage.setItem("lastConfirmed", topup.id);
+  const oid = orderOfTopup(topup) || d.orderId;
+  if (oid && state.orders.some((o) => o.id === oid)) {
+    state.selectedOrderId = oid; sessionStorage.setItem("selectedOrder", oid);
+  }
+  $("#sum-status").hidden = true;
+  if (!state.topups.some((x) => x.id === topup.id)) state.topups.unshift(topup);
+  if (currentView() !== "checkout") { location.hash = "#checkout"; return; } // из истории возвращаемся к заказу
+  // Сразу показываем «Ожидаем подтверждения», дальше статус этой заявки проверяет опрос
   renderCheckout();
-  pollFlow();
 });
-
-function showFlowStatus() {
-  const f = state.flow;
-  if (!f) return;
-  const box = $("#sum-status");
-  if (f.phase === "awaiting_credit") {
-    setStatus(box, "", `Оператор подтвердил оплату ${money(f.amount)}. Ждём зачисления на баланс…`);
-  } else if (f.phase === "credited") {
-    const o = state.orders.find((x) => x.id === f.orderId);
-    const tail = o && o.status !== "paid" ? ` Заказ «${o.title}» можно оплатить.` : "";
-    setStatus(box, "ok", `Пополнение ${money(f.amount)} зачислено${f.via === "reconciliation" ? " (восстановлено сверкой)" : ""}.${tail}`);
-  } else if (f.phase === "failed") {
-    setStatus(box, "err", "Оператор отклонил платёж, баланс не изменился.");
-  }
-}
-
-let flowTimer = null;
-async function pollFlow() {
-  clearTimeout(flowTimer);
-  const f = state.flow;
-  if (!f || f.phase !== "awaiting_credit") return;
-  const r = await api("GET", `/api/topups/${enc(f.topupId)}`);
-  if (r.ok && state.flow === f) {
-    if (r.data.credited) { f.phase = "credited"; f.via = r.data.credited_via; }
-    else if (r.data.status === "failed") f.phase = "failed";
-  }
-  if (f.phase !== "awaiting_credit") {
-    await refresh();
-    showFlowStatus();
-    return;
-  }
-  flowTimer = setTimeout(pollFlow, POLL_MS);
-}
 
 // ---------- История ----------
 
 const VIA = { webhook: "вебхук", reconciliation: "восстановлено сверкой", order: "оплата заказа" };
 const TOPUP_STATUS = { pending: "ожидает", succeeded: "успешно", failed: "отклонено" };
+const STAGE_RU = { draft: "не отправлена оператору", awaiting: "ожидаем подтверждения", processing: "в обработке", credited: "зачислено", failed: "отклонено" };
 
 async function renderHistory() {
   $("#h-balance").textContent = money(state.balance ?? 0);
@@ -416,14 +468,23 @@ async function renderHistory() {
     el("td", { class: "num" }, (e.amount_cents > 0 ? "+" : "") + money(e.amount_cents)),
     el("td", { class: "num" }, money(e.balance_after_cents)))) : [emptyRow(5, "Баланс ещё не менялся")]));
 
-  $("#h-topups").replaceChildren(...(state.topups.length ? state.topups.map((t) => el("tr", {},
-    el("td", {}, time(t.created_at)),
-    el("td", { class: "num" }, money(t.amount_cents)),
-    el("td", {}, orderOfTopup(t) ? orderTitle(orderOfTopup(t)) : "—"),
-    el("td", {}, el("span", { class: "tag" + (t.status === "failed" ? " err" : t.status === "succeeded" ? " ok" : "") }, TOPUP_STATUS[t.status] || t.status)),
-    el("td", {}, t.credited
-      ? el("span", { class: "tag" + (t.credited_via === "reconciliation" ? " recovered" : "") }, `${VIA[t.credited_via] || t.credited_via}, ${time(t.credited_at)}`)
-      : el("span", { class: "tag" }, "нет")))) : [emptyRow(5, "Пополнений нет")]));
+  $("#h-topups").replaceChildren(...(state.topups.length ? state.topups.map((t) => {
+    const stage = topupStage(t);
+    let action = null;
+    if (stage === "draft") {
+      action = el("button", { type: "button" }, "Завершить пополнение");
+      action.addEventListener("click", () => finishTopup(t));
+    }
+    return el("tr", {},
+      el("td", {}, time(t.created_at)),
+      el("td", { class: "num" }, money(t.amount_cents)),
+      el("td", {}, orderOfTopup(t) ? orderTitle(orderOfTopup(t)) : "—"),
+      el("td", {}, el("span", { class: "tag" + (stage === "failed" ? " err" : stage === "credited" ? " ok" : "") }, STAGE_RU[stage] || stage)),
+      el("td", {}, t.credited
+        ? el("span", { class: "tag" + (t.credited_via === "reconciliation" ? " recovered" : "") }, `${VIA[t.credited_via] || t.credited_via}, ${time(t.credited_at)}`)
+        : el("span", { class: "tag" }, "нет")),
+      el("td", {}, action));
+  }) : [emptyRow(6, "Пополнений нет")]));
 
   $("#h-orders").replaceChildren(...(state.orders.length ? state.orders.map((o) => el("tr", {},
     el("td", {}, o.title, " ", el("code", {}, o.id)),
@@ -524,7 +585,6 @@ $("#d-reconcile").addEventListener("click", async (ev) => {
   setStatus($("#d-recon-result"), "ok",
     `Проверено у оператора: ${r.data.checked}. Восстановлено пополнений: ${rec.length}. Баланс ${money(before)} → ${money(state.balance)}.`,
     rec.length ? el("ul", {}, rec.map((id) => el("li", {}, el("code", {}, id)))) : null);
-  if (state.flow) pollFlow();
 });
 
 $("#d-race").addEventListener("click", async (ev) => {
@@ -557,10 +617,14 @@ $("#d-reset").addEventListener("click", async (ev) => {
   const btn = ev.currentTarget; btn.disabled = true;
   await api("POST", "/api/demo/reset");
   btn.disabled = false;
-  state.flow = null; demoSelected = null;
+  demoSelected = null; state.lastConfirmedId = null; sessionStorage.removeItem("lastConfirmed");
   sessionStorage.removeItem("selectedOrder"); state.selectedOrderId = null;
   await refresh();
 });
+
+const modeSelect = $("#d-checkout-mode");
+modeSelect.value = localStorage.getItem("checkoutMode") || "succeeded:deliver";
+modeSelect.addEventListener("change", () => localStorage.setItem("checkoutMode", modeSelect.value));
 
 // ---------- Нагрузка и график ----------
 
