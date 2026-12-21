@@ -1,0 +1,63 @@
+:root {
+  --bg: #f6f5f2; --card: #fff; --text: #1d1d1b; --muted: #6b6a66; --line: #e4e2dc;
+  --accent: #2f5bd3; --ok: #1f7a4d; --ok-bg: #e3f3ea; --warn: #8a5a00; --warn-bg: #fbf0d9;
+  --err: #b3261e; --err-bg: #fbe4e2; --info: #4b3fb5; --info-bg: #ebe8fb;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); }
+h1 { margin: 0; font-size: 1.4rem; }
+h2 { margin: 0 0 .75rem; font-size: 1.05rem; }
+code { font-size: .85em; background: #f0eee9; padding: 1px 4px; border-radius: 4px; }
+.muted { color: var(--muted); margin: .2rem 0; }
+.small { font-size: .85rem; }
+
+.top { display: flex; justify-content: space-between; align-items: center; padding: 1.25rem 2rem; background: var(--card); border-bottom: 1px solid var(--line); }
+.balance { text-align: right; }
+.balance strong { display: block; font-size: 2rem; font-variant-numeric: tabular-nums; }
+
+.grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; padding: 1rem 2rem 3rem; max-width: 1200px; margin: 0 auto; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 1.1rem 1.25rem; }
+.card.wide { grid-column: 1 / -1; }
+@media (max-width: 800px) { .grid { grid-template-columns: 1fr; padding: 1rem; } .top { padding: 1rem; } }
+
+.row { display: flex; gap: .75rem; align-items: flex-end; flex-wrap: wrap; }
+label { display: flex; flex-direction: column; gap: .25rem; font-size: .85rem; color: var(--muted); }
+input { font: inherit; padding: .5rem .6rem; border: 1px solid var(--line); border-radius: 6px; width: 10rem; color: var(--text); }
+button { font: inherit; padding: .5rem .9rem; border-radius: 6px; border: 1px solid var(--line); background: #fff; cursor: pointer; }
+button:hover:not(:disabled) { border-color: #bdbab2; }
+button:disabled { opacity: .5; cursor: default; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.danger { color: var(--err); }
+.buttons { display: flex; flex-wrap: wrap; gap: .5rem; }
+
+.checkout { margin-top: 1rem; border-top: 1px dashed var(--line); padding-top: .9rem; }
+.checkout-head { display: flex; justify-content: space-between; align-items: center; gap: .5rem; }
+.operator { margin-top: .5rem; background: #faf9f6; border: 1px solid var(--line); border-radius: 8px; padding: .6rem .75rem; }
+.operator p { margin: 0 0 .5rem; }
+
+.list { list-style: none; padding: 0; margin: 0; }
+.list li { display: flex; justify-content: space-between; align-items: center; gap: .5rem; padding: .55rem 0; border-bottom: 1px solid var(--line); }
+.list li:last-child { border-bottom: 0; }
+.list .amount { font-variant-numeric: tabular-nums; margin-left: auto; margin-right: .5rem; }
+
+.result { margin-top: .9rem; padding: .6rem .75rem; border-radius: 8px; font-size: .9rem; background: #f4f3ef; }
+.result.ok { background: var(--ok-bg); color: var(--ok); }
+.result.err { background: var(--err-bg); color: var(--err); }
+.result ul { margin: .3rem 0 0; padding-left: 1.2rem; }
+
+.banner { margin: 1rem 2rem 0; padding: .6rem .9rem; border-radius: 8px; }
+.banner.error { background: var(--err-bg); color: var(--err); }
+
+table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+th, td { text-align: left; padding: .45rem .5rem; border-bottom: 1px solid var(--line); }
+th { color: var(--muted); font-weight: 500; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+td.plus { color: var(--ok); } td.minus { color: var(--text); }
+tr.empty td { color: var(--muted); text-align: center; padding: 1rem; }
+
+.badge { display: inline-block; font-size: .75rem; padding: 2px 8px; border-radius: 999px; background: #eeece6; color: var(--muted); white-space: nowrap; }
+.badge.pending { background: var(--warn-bg); color: var(--warn); }
+.badge.succeeded, .badge.paid, .badge.webhook { background: var(--ok-bg); color: var(--ok); }
+.badge.failed { background: var(--err-bg); color: var(--err); }
+.badge.recovered { background: var(--info-bg); color: var(--info); }

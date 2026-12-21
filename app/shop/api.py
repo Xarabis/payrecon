@@ -1,0 +1,177 @@
+import json
+import logging
+from urllib.parse import quote
+
+import httpx
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+from sqlalchemy import text
+
+from app.shop.service import Shop, ShopError
+from app.signing import verify
+
+log = logging.getLogger("shop.api")
+router = APIRouter(prefix="/api", tags=["shop"])
+
+DEMO_CUSTOMER = "cust_1"
+
+
+def _shop(request: Request) -> Shop:
+    return request.app.state.shop
+
+
+def _err(e: ShopError) -> JSONResponse:
+    return JSONResponse({"error": e.code, **e.extra}, status_code=e.status)
+
+
+class CreateTopup(BaseModel):
+    customer_id: str = DEMO_CUSTOMER
+    amount_cents: int
+
+
+class PayOrder(BaseModel):
+    customer_id: str = DEMO_CUSTOMER
+
+
+@router.get("/customers/{cid}")
+async def get_customer(cid: str, request: Request):
+    try:
+        return await _shop(request).get_customer(cid)
+    except ShopError as e:
+        return _err(e)
+
+
+@router.get("/customers/{cid}/ledger")
+async def ledger(cid: str, request: Request, limit: int = 200):
+    return await _shop(request).ledger(cid, limit)
+
+
+@router.post("/topups")
+async def create_topup(body: CreateTopup, request: Request):
+    shop = _shop(request)
+    try:
+        topup = await shop.create_topup(body.customer_id, body.amount_cents)
+    except ShopError as e:
+        return _err(e)
+    try:
+        payment = await request.app.state.operator_client.create_payment(topup["id"], topup["amount_cents"])
+    except httpx.HTTPError as exc:
+        # The operator may or may not have created the payment. merchant_ref makes a
+        # retry safe; we mark the top-up failed only so the UI does not hang. If the
+        # operator did create it and the customer pays, reconciliation still credits it.
+        log.error("operator create_payment failed for %s: %s", topup["id"], exc)
+        await shop.mark_topup_failed(topup["id"], "operator_unavailable")
+        return JSONResponse({"error": "operator_unavailable", "topup": await shop.get_topup(topup["id"])}, 502)
+    topup = await shop.attach_operator_payment(topup["id"], payment["id"])
+    topup["checkout_url"] = f"{payment['checkout_url']}?return_url={quote('/?topup=' + topup['id'], safe='')}"
+    return topup
+
+
+@router.get("/topups")
+async def list_topups(request: Request, customer_id: str = DEMO_CUSTOMER):
+    return await _shop(request).list_topups(customer_id)
+
+
+@router.get("/topups/{topup_id}")
+async def get_topup(topup_id: str, request: Request):
+    try:
+        return await _shop(request).get_topup(topup_id)
+    except ShopError as e:
+        return _err(e)
+
+
+@router.get("/orders")
+async def list_orders(request: Request, customer_id: str = DEMO_CUSTOMER):
+    return await _shop(request).list_orders(customer_id)
+
+
+@router.post("/orders/{order_id}/pay")
+async def pay_order(order_id: str, body: PayOrder, request: Request):
+    try:
+        return await _shop(request).pay_order(order_id, body.customer_id)
+    except ShopError as e:
+        return _err(e)
+
+
+@router.post("/webhooks/operator")
+async def operator_webhook(request: Request):
+    """Webhook receiver. Signature is checked on the raw body; processing is idempotent,
+    so duplicates and late deliveries are acknowledged with 200 and change nothing."""
+    body = await request.body()
+    shop = _shop(request)
+    valid = verify(request.app.state.settings.webhook_secret, body, request.headers.get("X-Signature"))
+    event, payment_id, event_type = None, None, None
+    try:
+        event = json.loads(body)
+        payment_id = event["data"]["id"]
+        event_type = event["type"]
+    except (ValueError, KeyError, TypeError):
+        pass
+
+    if not valid:
+        result, status = "invalid_signature", 401
+    elif event is None or payment_id is None:
+        result, status = "malformed", 400
+    else:
+        d = event["data"]
+        result = await shop.apply_operator_status(
+            topup_id=d["merchant_ref"], operator_payment_id=d["id"],
+            amount_cents=d["amount_cents"], status=d["status"], source="webhook",
+        )
+        # unknown/mismatch: acknowledge (retrying will not help), log loudly, reconciliation reports it.
+        status = 200
+
+    async with shop.engine.begin() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO webhook_events (operator_payment_id, event_type, signature_valid, result, body) "
+                "VALUES (:p, :t, :v, :r, :b)"
+            ),
+            {"p": payment_id, "t": event_type, "v": valid, "r": result, "b": body.decode(errors="replace")[:4000]},
+        )
+    return JSONResponse({"result": result}, status_code=status)
+
+
+@router.get("/webhooks/events")
+async def webhook_events(request: Request, limit: int = 50):
+    async with _shop(request).engine.connect() as conn:
+        rows = (
+            await conn.execute(
+                text(
+                    "SELECT id, received_at, operator_payment_id, event_type, signature_valid, result "
+                    "FROM webhook_events ORDER BY id DESC LIMIT :l"
+                ),
+                {"l": limit},
+            )
+        ).mappings().all()
+    return [{**r, "received_at": r["received_at"].isoformat()} for r in rows]
+
+
+@router.post("/reconcile")
+async def reconcile(request: Request):
+    try:
+        return await request.app.state.reconciler.run("manual")
+    except httpx.HTTPError as exc:
+        return JSONResponse({"error": "operator_unavailable", "detail": str(exc)}, status_code=502)
+
+
+@router.get("/reconciliations")
+async def reconciliations(request: Request, limit: int = 20):
+    return await request.app.state.reconciler.list_runs(limit)
+
+
+@router.get("/health/invariants")
+async def invariants(request: Request):
+    res = await _shop(request).check_invariants()
+    return JSONResponse(res, status_code=200 if res["ok"] else 500)
+
+
+@router.post("/demo/reset")
+async def demo_reset(request: Request):
+    """Wipe all data and seed: cust_1 with $100 (a real top-up through the operator and a
+    webhook) and two $80 orders plus a couple of cheaper ones."""
+    from app.seed import reset_and_seed
+
+    await reset_and_seed(request.app)
+    return {"customer": await _shop(request).get_customer(DEMO_CUSTOMER)}

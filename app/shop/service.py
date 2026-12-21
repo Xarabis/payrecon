@@ -1,0 +1,369 @@
+"""Shop domain: balances, top-ups, orders, ledger.
+
+Money invariants and how they are enforced (all in Postgres, so they hold with any
+number of app instances):
+
+* A top-up hits the balance at most once: the credit is a conditional
+  `UPDATE topups ... WHERE credited = false` in the same transaction as the balance
+  change and the ledger row; `UNIQUE (kind, ref_id)` on the ledger is the backstop.
+* The balance never goes negative: the debit is
+  `UPDATE customers SET balance = balance - X WHERE balance >= X`, which Postgres
+  re-evaluates after waiting for the row lock; `CHECK (balance >= 0)` is the backstop.
+* balance == sum(ledger) per customer (checked by `check_invariants`).
+"""
+
+import logging
+
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+
+from app.ids import new_id
+
+log = logging.getLogger("shop")
+
+
+class ShopError(Exception):
+    def __init__(self, status: int, code: str, **extra):
+        super().__init__(code)
+        self.status = status
+        self.code = code
+        self.extra = extra
+
+
+def _iso(v):
+    return v.isoformat() if v is not None else None
+
+
+def topup_json(r) -> dict:
+    return {
+        "id": r.id,
+        "customer_id": r.customer_id,
+        "amount_cents": r.amount_cents,
+        "status": r.status,
+        "operator_payment_id": r.operator_payment_id,
+        "credited": r.credited,
+        "credited_via": r.credited_via,
+        "failure_reason": r.failure_reason,
+        "created_at": _iso(r.created_at),
+        "credited_at": _iso(r.credited_at),
+    }
+
+
+def order_json(r) -> dict:
+    return {
+        "id": r.id,
+        "customer_id": r.customer_id,
+        "title": r.title,
+        "amount_cents": r.amount_cents,
+        "status": r.status,
+        "created_at": _iso(r.created_at),
+        "paid_at": _iso(r.paid_at),
+    }
+
+
+class Shop:
+    def __init__(self, engine: AsyncEngine):
+        self.engine = engine
+
+    # ---------- customers ----------
+
+    async def ensure_customer(self, customer_id: str) -> None:
+        async with self.engine.begin() as conn:
+            await conn.execute(
+                text("INSERT INTO customers (id) VALUES (:id) ON CONFLICT DO NOTHING"), {"id": customer_id}
+            )
+
+    async def get_customer(self, customer_id: str) -> dict:
+        async with self.engine.connect() as conn:
+            row = (
+                await conn.execute(text("SELECT * FROM customers WHERE id = :id"), {"id": customer_id})
+            ).first()
+        if row is None:
+            raise ShopError(404, "customer_not_found")
+        return {"id": row.id, "balance_cents": row.balance_cents}
+
+    # ---------- top-ups ----------
+
+    async def create_topup(self, customer_id: str, amount_cents: int) -> dict:
+        if amount_cents <= 0 or amount_cents > 10_000_00:
+            raise ShopError(400, "invalid_amount")
+        await self.get_customer(customer_id)
+        topup_id = new_id("top")
+        async with self.engine.begin() as conn:
+            row = (
+                await conn.execute(
+                    text(
+                        "INSERT INTO topups (id, customer_id, amount_cents, status) "
+                        "VALUES (:id, :c, :a, 'pending') RETURNING *"
+                    ),
+                    {"id": topup_id, "c": customer_id, "a": amount_cents},
+                )
+            ).one()
+        return topup_json(row)
+
+    async def attach_operator_payment(self, topup_id: str, operator_payment_id: str) -> dict:
+        async with self.engine.begin() as conn:
+            row = (
+                await conn.execute(
+                    text(
+                        "UPDATE topups SET operator_payment_id = :op, updated_at = now() "
+                        "WHERE id = :id AND (operator_payment_id IS NULL OR operator_payment_id = :op) RETURNING *"
+                    ),
+                    {"id": topup_id, "op": operator_payment_id},
+                )
+            ).one()
+        return topup_json(row)
+
+    async def get_topup(self, topup_id: str) -> dict:
+        async with self.engine.connect() as conn:
+            row = (await conn.execute(text("SELECT * FROM topups WHERE id = :id"), {"id": topup_id})).first()
+        if row is None:
+            raise ShopError(404, "topup_not_found")
+        return topup_json(row)
+
+    async def list_topups(self, customer_id: str, limit: int = 100) -> list[dict]:
+        async with self.engine.connect() as conn:
+            rows = (
+                await conn.execute(
+                    text("SELECT * FROM topups WHERE customer_id = :c ORDER BY created_at DESC LIMIT :l"),
+                    {"c": customer_id, "l": limit},
+                )
+            ).all()
+        return [topup_json(r) for r in rows]
+
+    async def apply_operator_status(
+        self, *, topup_id: str, operator_payment_id: str, amount_cents: int, status: str, source: str
+    ) -> str:
+        """Apply the operator's final status for a payment. Idempotent and safe under concurrency.
+
+        Used by both the webhook handler and reconciliation. Returns one of:
+        credited | already_credited | marked_failed | already_failed | still_pending |
+        unknown_topup | mismatch
+        """
+        async with self.engine.begin() as conn:
+            topup = (
+                await conn.execute(text("SELECT * FROM topups WHERE id = :id"), {"id": topup_id})
+            ).first()
+            if topup is None:
+                return "unknown_topup"
+            if topup.amount_cents != amount_cents or (
+                topup.operator_payment_id is not None and topup.operator_payment_id != operator_payment_id
+            ):
+                log.error(
+                    "operator data mismatch for %s: ours=(%s,%s) theirs=(%s,%s)",
+                    topup_id, topup.operator_payment_id, topup.amount_cents, operator_payment_id, amount_cents,
+                )
+                return "mismatch"
+            if status == "pending":
+                return "still_pending"
+            if status == "failed":
+                res = await conn.execute(
+                    text(
+                        "UPDATE topups SET status = 'failed', operator_payment_id = :op, "
+                        "failure_reason = 'declined_by_operator', updated_at = now() "
+                        "WHERE id = :id AND status = 'pending'"
+                    ),
+                    {"id": topup_id, "op": operator_payment_id},
+                )
+                return "marked_failed" if res.rowcount else "already_failed"
+            if status != "succeeded":
+                return "mismatch"
+            return await self._credit(conn, topup_id, operator_payment_id, source)
+
+    async def _credit(self, conn: AsyncConnection, topup_id: str, operator_payment_id: str, source: str) -> str:
+        # The WHERE clause is the idempotency gate: under concurrent delivery (webhook +
+        # reconciliation, duplicate webhooks) the second transaction blocks on the row
+        # lock, re-checks `credited = false` after the first commits and updates nothing.
+        # A top-up we had marked failed is still credited if the operator says it
+        # succeeded: the operator's money movement is the source of truth.
+        row = (
+            await conn.execute(
+                text(
+                    """
+                    UPDATE topups
+                       SET status = 'succeeded', credited = true, credited_via = :src,
+                           credited_at = now(), updated_at = now(), operator_payment_id = :op,
+                           failure_reason = NULL
+                     WHERE id = :id AND credited = false
+                 RETURNING customer_id, amount_cents
+                    """
+                ),
+                {"id": topup_id, "src": source, "op": operator_payment_id},
+            )
+        ).first()
+        if row is None:
+            return "already_credited"
+        balance = (
+            await conn.execute(
+                text(
+                    "UPDATE customers SET balance_cents = balance_cents + :a WHERE id = :c RETURNING balance_cents"
+                ),
+                {"a": row.amount_cents, "c": row.customer_id},
+            )
+        ).scalar_one()
+        await conn.execute(
+            text(
+                "INSERT INTO ledger_entries (customer_id, kind, amount_cents, balance_after_cents, ref_id, source) "
+                "VALUES (:c, 'topup', :a, :b, :ref, :src)"
+            ),
+            {"c": row.customer_id, "a": row.amount_cents, "b": balance, "ref": topup_id, "src": source},
+        )
+        log.info("credited %s (%s cents) via %s", topup_id, row.amount_cents, source)
+        return "credited"
+
+    async def mark_topup_failed(self, topup_id: str, reason: str) -> None:
+        async with self.engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "UPDATE topups SET status='failed', failure_reason=:r, updated_at=now() "
+                    "WHERE id=:id AND status='pending'"
+                ),
+                {"id": topup_id, "r": reason},
+            )
+
+    # ---------- orders ----------
+
+    async def create_order(self, customer_id: str, title: str, amount_cents: int, order_id: str | None = None) -> dict:
+        async with self.engine.begin() as conn:
+            row = (
+                await conn.execute(
+                    text(
+                        "INSERT INTO orders (id, customer_id, title, amount_cents, status) "
+                        "VALUES (:id, :c, :t, :a, 'unpaid') RETURNING *"
+                    ),
+                    {"id": order_id or new_id("ord"), "c": customer_id, "t": title, "a": amount_cents},
+                )
+            ).one()
+        return order_json(row)
+
+    async def list_orders(self, customer_id: str) -> list[dict]:
+        async with self.engine.connect() as conn:
+            rows = (
+                await conn.execute(
+                    text("SELECT * FROM orders WHERE customer_id = :c ORDER BY created_at, id"), {"c": customer_id}
+                )
+            ).all()
+        return [order_json(r) for r in rows]
+
+    async def pay_order(self, order_id: str, customer_id: str) -> dict:
+        """Pay an order from the internal balance, atomically.
+
+        Both statements run in one transaction. Two concurrent payments for different
+        orders contend on the customer row: the second waits for the first to commit,
+        re-evaluates `balance_cents >= amount` against the new balance and fails, which
+        rolls back its order update too.
+        """
+        async with self.engine.connect() as conn:
+            async with conn.begin() as tx:
+                order = (
+                    await conn.execute(
+                        text(
+                            "UPDATE orders SET status = 'paid', paid_at = now() "
+                            "WHERE id = :o AND customer_id = :c AND status = 'unpaid' RETURNING *"
+                        ),
+                        {"o": order_id, "c": customer_id},
+                    )
+                ).first()
+                if order is None:
+                    existing = (
+                        await conn.execute(
+                            text("SELECT status FROM orders WHERE id = :o AND customer_id = :c"),
+                            {"o": order_id, "c": customer_id},
+                        )
+                    ).first()
+                    await tx.rollback()
+                    if existing is None:
+                        raise ShopError(404, "order_not_found")
+                    raise ShopError(409, "already_paid")
+                balance = (
+                    await conn.execute(
+                        text(
+                            "UPDATE customers SET balance_cents = balance_cents - :a "
+                            "WHERE id = :c AND balance_cents >= :a RETURNING balance_cents"
+                        ),
+                        {"a": order.amount_cents, "c": customer_id},
+                    )
+                ).scalar_one_or_none()
+                if balance is None:
+                    await tx.rollback()
+                    current = await self.get_customer(customer_id)
+                    raise ShopError(
+                        409, "insufficient_funds",
+                        balance_cents=current["balance_cents"], required_cents=order.amount_cents,
+                    )
+                await conn.execute(
+                    text(
+                        "INSERT INTO ledger_entries (customer_id, kind, amount_cents, balance_after_cents, ref_id, source) "
+                        "VALUES (:c, 'order_payment', :a, :b, :ref, 'order')"
+                    ),
+                    {"c": customer_id, "a": -order.amount_cents, "b": balance, "ref": order_id},
+                )
+        log.info("order %s paid by %s, balance now %s", order_id, customer_id, balance)
+        return {"order": order_json(order), "balance_cents": balance}
+
+    # ---------- history & checks ----------
+
+    async def ledger(self, customer_id: str, limit: int = 200) -> list[dict]:
+        async with self.engine.connect() as conn:
+            rows = (
+                await conn.execute(
+                    text("SELECT * FROM ledger_entries WHERE customer_id = :c ORDER BY id DESC LIMIT :l"),
+                    {"c": customer_id, "l": limit},
+                )
+            ).all()
+        return [
+            {
+                "id": r.id,
+                "created_at": _iso(r.created_at),
+                "kind": r.kind,
+                "amount_cents": r.amount_cents,
+                "balance_after_cents": r.balance_after_cents,
+                "ref_id": r.ref_id,
+                "source": r.source,
+            }
+            for r in rows
+        ]
+
+    async def check_invariants(self) -> dict:
+        """Cheap consistency audit; returns the list of violations (empty when healthy)."""
+        async with self.engine.connect() as conn:
+            drift = (
+                await conn.execute(
+                    text(
+                        """
+                        SELECT c.id, c.balance_cents, COALESCE(SUM(l.amount_cents), 0) AS ledger_sum
+                          FROM customers c LEFT JOIN ledger_entries l ON l.customer_id = c.id
+                         GROUP BY c.id HAVING c.balance_cents <> COALESCE(SUM(l.amount_cents), 0)
+                        """
+                    )
+                )
+            ).all()
+            uncredited_ledger = (
+                await conn.execute(
+                    text(
+                        """
+                        SELECT t.id FROM topups t
+                         WHERE t.credited <> EXISTS (
+                               SELECT 1 FROM ledger_entries l WHERE l.kind = 'topup' AND l.ref_id = t.id)
+                        """
+                    )
+                )
+            ).scalars().all()
+            paid_mismatch = (
+                await conn.execute(
+                    text(
+                        """
+                        SELECT o.id FROM orders o
+                         WHERE (o.status = 'paid') <> EXISTS (
+                               SELECT 1 FROM ledger_entries l WHERE l.kind = 'order_payment' AND l.ref_id = o.id)
+                        """
+                    )
+                )
+            ).scalars().all()
+        violations = (
+            [{"type": "balance_ne_ledger", "customer_id": r.id, "balance": r.balance_cents, "ledger": r.ledger_sum}
+             for r in drift]
+            + [{"type": "topup_ledger_mismatch", "topup_id": t} for t in uncredited_ledger]
+            + [{"type": "order_ledger_mismatch", "order_id": o} for o in paid_mismatch]
+        )
+        return {"ok": not violations, "violations": violations}

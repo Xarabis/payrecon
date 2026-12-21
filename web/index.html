@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Магазин: баланс и оплата</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="top">
+    <div>
+      <h1>Внутренний баланс</h1>
+      <p class="muted">Покупатель <code id="customer-id">cust_1</code></p>
+    </div>
+    <div class="balance">
+      <span class="muted">Доступно</span>
+      <strong id="balance">—</strong>
+    </div>
+  </header>
+
+  <div id="api-error" class="banner error" hidden></div>
+
+  <main class="grid">
+    <!-- Пополнение -->
+    <section class="card" id="topup">
+      <h2>Пополнение</h2>
+      <form id="topup-form" class="row">
+        <label>Сумма, $
+          <input id="topup-amount" type="number" min="1" max="10000" step="0.01" value="100" required>
+        </label>
+        <button type="submit" class="primary">Пополнить</button>
+      </form>
+
+      <div id="checkout" class="checkout" hidden>
+        <div class="checkout-head">
+          <span>Платёж <code id="checkout-id"></code></span>
+          <span id="checkout-status" class="badge"></span>
+        </div>
+        <p id="checkout-hint" class="muted small"></p>
+
+        <div id="operator-panel" class="operator">
+          <p class="small"><strong>Платёжная форма оператора (мок).</strong> Выберите исход и судьбу вебхука:</p>
+          <div class="buttons">
+            <button data-outcome="succeeded" data-webhook="deliver">Оплатить, вебхук дошёл</button>
+            <button data-outcome="succeeded" data-webhook="drop">Оплатить, вебхук потерян</button>
+            <button data-outcome="succeeded" data-webhook="delay">Оплатить, вебхук задержан</button>
+            <button data-outcome="failed" data-webhook="deliver" class="danger">Отказ банка</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Заказы -->
+    <section class="card" id="orders">
+      <h2>Заказы</h2>
+      <ul id="orders-list" class="list"></ul>
+      <div id="pay-result" class="result" hidden></div>
+    </section>
+
+    <!-- Сверка -->
+    <section class="card" id="reconcile">
+      <h2>Сверка с оператором</h2>
+      <p class="muted small">Запрашивает операции у оператора напрямую (не через вебхуки) и зачисляет пропущенные пополнения.</p>
+      <button id="reconcile-btn" class="primary">Запустить сверку</button>
+      <div id="reconcile-result" class="result" hidden></div>
+    </section>
+
+    <!-- Проверка гонки -->
+    <section class="card" id="race">
+      <h2>Проверка: две оплаты одновременно</h2>
+      <p class="muted small">Сбрасывает демо-данные (баланс $100, два заказа по $80) и отправляет обе оплаты параллельно. Ожидается: одна принята, вторая отклонена из‑за нехватки средств.</p>
+      <button id="race-btn">Запустить проверку</button>
+      <div id="race-result" class="result" hidden></div>
+    </section>
+
+    <!-- Пополнения -->
+    <section class="card wide" id="topups">
+      <h2>Пополнения</h2>
+      <table>
+        <thead><tr><th>Создано</th><th>Платёж</th><th class="num">Сумма</th><th>Статус</th><th>Зачислено</th></tr></thead>
+        <tbody id="topups-body"></tbody>
+      </table>
+      <div id="late-result" class="result" hidden></div>
+    </section>
+
+    <!-- История -->
+    <section class="card wide" id="history">
+      <h2>История баланса</h2>
+      <p class="muted small">Каждая строка изменила баланс. Пометка <span class="badge recovered">восстановлено сверкой</span> значит, что вебхук не дошёл и операцию нашла сверка.</p>
+      <table>
+        <thead><tr><th>Когда</th><th>Операция</th><th>Источник</th><th class="num">Сумма</th><th class="num">Остаток после</th></tr></thead>
+        <tbody id="ledger-body"></tbody>
+      </table>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
