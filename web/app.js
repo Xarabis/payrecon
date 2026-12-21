@@ -573,7 +573,7 @@ const STEP_RU = {
   topup: "3. пополнение",
   pay_second: "4. оплата второго заказа",
 };
-const CHAIN_RU = { queued: "в очереди", setup: "готовим кошелёк", running: "выполняет шаги", waiting_credit: "ждёт зачисления", done: "завершил", stopped: "остановлен", failed: "ошибка" };
+const CHAIN_RU = { queued: "в очереди", setup: "готовим кошелёк", ready: "кошелёк готов, ждёт старта", running: "выполняет шаги", waiting_credit: "ждёт зачисления", done: "завершил", stopped: "остановлен", failed: "ошибка" };
 // cust_op_e0352efb32bcd13f_0001 -> «покупатель 0001»; полный id в подсказке и в списке
 const whoShort = (cid) => { const m = /_(\d+)$/.exec(cid || ""); return m ? `покупатель ${m[1]}` : cid; };
 const signed = (c) => (c > 0 ? "+" : c < 0 ? "−" : "") + money(Math.abs(c));
@@ -757,8 +757,10 @@ function renderChainCounters(c) {
   box.hidden = false;
   box.replaceChildren(
     el("strong", {}, `Покупателей ${ch.planned}`),
-    ` · одновременно активны кошельков: ${c.wallets_active ?? 0}` +
-    ` · готовим кошелёк: ${ch.setup ?? 0} · выполняют шаги: ${ch.running ?? 0} · ждут зачисления: ${ch.waiting_credit ?? 0}` +
+    ` · кошельков подготовлено: ${c.wallets_prepared ?? 0} из ${ch.planned}` +
+    ` · сейчас внутри цепочки: ${c.wallets_active ?? 0}` +
+    (ch.setup ? ` · готовим кошелёк: ${ch.setup}` : "") + (ch.ready ? ` · готовы и ждут старта: ${ch.ready}` : "") +
+    ` · выполняют шаги: ${ch.running ?? 0} · ждут зачисления: ${ch.waiting_credit ?? 0}` +
     ` · завершили: ${ch.done ?? 0}` + (ch.queued ? ` · в очереди: ${ch.queued}` : "") +
     (ch.stopped ? ` · остановлены: ${ch.stopped}` : "") + (ch.failed ? ` · ошибка: ${ch.failed}` : ""));
 }
@@ -852,6 +854,8 @@ function renderSummary(st) {
       cell("Последняя операция завершилась через", secs(s.complete_duration_ms)),
       ...(s.chains_planned ? [
         cell("Разных кошельков участвовало", s.wallets_used),
+        cell("Кошельки подготовлены заранее за", secs(s.prepare_duration_ms)),
+        cell("Пик: покупателей внутри цепочки одновременно", s.max_wallets_active),
         cell("Цепочки сошлись: −80, +60, −80, баланс 0", `${s.chains_ok ?? "—"} из ${s.chains_planned}`),
         cell("Цепочки не сошлись", s.chains_mismatch),
       ] : [])),
