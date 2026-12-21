@@ -31,6 +31,8 @@ def create_app(settings: Settings = default_settings, http_client: httpx.AsyncCl
         await apply_schema(engine)
         http = http_client or httpx.AsyncClient()
         app.state.settings = settings
+        app.state.http = http
+        app.state.http_injected = http_client is not None
         app.state.engine = engine
         app.state.shop = Shop(engine)
         app.state.operator = MockOperator(

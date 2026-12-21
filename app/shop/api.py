@@ -28,6 +28,7 @@ def _err(e: ShopError) -> JSONResponse:
 class CreateTopup(BaseModel):
     customer_id: str = DEMO_CUSTOMER
     amount_cents: int
+    order_id: str | None = None
 
 
 class PayOrder(BaseModel):
@@ -49,21 +50,33 @@ async def ledger(cid: str, request: Request, limit: int = 200):
 
 @router.post("/topups")
 async def create_topup(body: CreateTopup, request: Request):
+    """Idempotency-Key header (optional, recommended): one key per checkout attempt.
+    A repeat with the same key returns the same top-up (200, `"replayed": true`)."""
     shop = _shop(request)
+    key = request.headers.get("Idempotency-Key")
     try:
-        topup = await shop.create_topup(body.customer_id, body.amount_cents)
+        topup, created = await shop.create_topup(
+            body.customer_id, body.amount_cents, idempotency_key=key, order_id=body.order_id
+        )
     except ShopError as e:
         return _err(e)
+    if not created and topup["status"] != "pending":
+        # Final already (paid or failed): nothing to (re)register at the operator.
+        topup["replayed"] = True
+        topup["checkout_url"] = None
+        return topup
     try:
+        # Idempotent at the operator too (merchant_ref = top-up id), so a replay that
+        # races the first request, or follows a failed operator call, is safe.
         payment = await request.app.state.operator_client.create_payment(topup["id"], topup["amount_cents"])
     except httpx.HTTPError as exc:
-        # The operator may or may not have created the payment. merchant_ref makes a
-        # retry safe; we mark the top-up failed only so the UI does not hang. If the
-        # operator did create it and the customer pays, reconciliation still credits it.
+        # The operator may or may not have created the payment. The top-up stays
+        # pending: a retry with the same Idempotency-Key registers it again, and if the
+        # customer did pay, reconciliation still credits it.
         log.error("operator create_payment failed for %s: %s", topup["id"], exc)
-        await shop.mark_topup_failed(topup["id"], "operator_unavailable")
         return JSONResponse({"error": "operator_unavailable", "topup": await shop.get_topup(topup["id"])}, 502)
     topup = await shop.attach_operator_payment(topup["id"], payment["id"])
+    topup["replayed"] = not created
     topup["checkout_url"] = f"{payment['checkout_url']}?return_url={quote('/?topup=' + topup['id'], safe='')}"
     return topup
 
@@ -165,6 +178,36 @@ async def reconciliations(request: Request, limit: int = 20):
 async def invariants(request: Request):
     res = await _shop(request).check_invariants()
     return JSONResponse(res, status_code=200 if res["ok"] else 500)
+
+
+class LoadTest(BaseModel):
+    levels: list[int] = [1, 10, 25, 50, 100, 200]
+
+
+@router.post("/demo/loadtest")
+async def demo_loadtest(body: LoadTest, request: Request):
+    """Concurrent real HTTP payments per level on a fresh customer (cust_1 untouched)."""
+    from app.shop.loadtest import MAX_LEVEL, run_loadtest
+
+    if not body.levels or len(body.levels) > 10 or any(not 1 <= n <= MAX_LEVEL for n in body.levels):
+        return JSONResponse({"error": "invalid_levels", "max_level": MAX_LEVEL, "max_levels": 10}, 400)
+    return await run_loadtest(request.app, body.levels)
+
+
+@router.post("/demo/race-setup")
+async def demo_race_setup(request: Request):
+    """Fresh customer with $100 (real top-up + webhook) and two unpaid $80 orders, for
+    the concurrent-payment check. Each call makes a new customer; cust_1 is untouched."""
+    from app.ids import new_id
+    from app.seed import fund_customer
+
+    shop = _shop(request)
+    cid = new_id("cust_race")
+    await shop.ensure_customer(cid)
+    orders = [await shop.create_order(cid, title, 80_00) for title in ("Наушники", "Клавиатура")]
+    await fund_customer(request.app, cid, 100_00)
+    return {"customer_id": cid, "order_ids": [o["id"] for o in orders],
+            "balance_cents": (await shop.get_customer(cid))["balance_cents"]}
 
 
 @router.post("/demo/reset")

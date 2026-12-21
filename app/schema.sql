@@ -29,6 +29,13 @@ CREATE TABLE IF NOT EXISTS topups (
     )
 );
 CREATE INDEX IF NOT EXISTS topups_customer_idx ON topups (customer_id, created_at DESC);
+-- Added in round 2 (ALTER keeps the idempotent schema working on existing databases).
+-- idempotency_key: client-generated per checkout attempt; a retried POST returns the same top-up.
+-- order_id: the order the customer intended to pay with this top-up (UI hint only, no FK).
+ALTER TABLE topups ADD COLUMN IF NOT EXISTS idempotency_key text;
+ALTER TABLE topups ADD COLUMN IF NOT EXISTS order_id text;
+CREATE UNIQUE INDEX IF NOT EXISTS topups_idempotency_idx ON topups (customer_id, idempotency_key)
+    WHERE idempotency_key IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS orders (
     id            text PRIMARY KEY,

@@ -44,6 +44,8 @@ def topup_json(r) -> dict:
         "credited": r.credited,
         "credited_via": r.credited_via,
         "failure_reason": r.failure_reason,
+        "order_id": r.order_id,
+        "idempotency_key": r.idempotency_key,
         "created_at": _iso(r.created_at),
         "credited_at": _iso(r.credited_at),
     }
@@ -84,22 +86,45 @@ class Shop:
 
     # ---------- top-ups ----------
 
-    async def create_topup(self, customer_id: str, amount_cents: int) -> dict:
+    async def create_topup(
+        self, customer_id: str, amount_cents: int, *, idempotency_key: str | None = None, order_id: str | None = None
+    ) -> tuple[dict, bool]:
+        """Create a pending top-up. Returns (topup, created).
+
+        With an idempotency key, a retry of the same attempt (double click, network
+        retry, page reload) returns the existing top-up instead of creating a second
+        one; the unique index makes this hold under concurrent retries too.
+        """
         if amount_cents <= 0 or amount_cents > 10_000_00:
             raise ShopError(400, "invalid_amount")
+        if idempotency_key is not None and not (1 <= len(idempotency_key) <= 200):
+            raise ShopError(400, "invalid_idempotency_key")
         await self.get_customer(customer_id)
-        topup_id = new_id("top")
         async with self.engine.begin() as conn:
             row = (
                 await conn.execute(
                     text(
-                        "INSERT INTO topups (id, customer_id, amount_cents, status) "
-                        "VALUES (:id, :c, :a, 'pending') RETURNING *"
+                        """
+                        INSERT INTO topups (id, customer_id, amount_cents, status, idempotency_key, order_id)
+                        VALUES (:id, :c, :a, 'pending', :k, :o)
+                        ON CONFLICT (customer_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
+                        RETURNING *
+                        """
                     ),
-                    {"id": topup_id, "c": customer_id, "a": amount_cents},
+                    {"id": new_id("top"), "c": customer_id, "a": amount_cents, "k": idempotency_key, "o": order_id},
+                )
+            ).first()
+            if row is not None:
+                return topup_json(row), True
+            row = (
+                await conn.execute(
+                    text("SELECT * FROM topups WHERE customer_id = :c AND idempotency_key = :k"),
+                    {"c": customer_id, "k": idempotency_key},
                 )
             ).one()
-        return topup_json(row)
+        if row.amount_cents != amount_cents or (order_id is not None and row.order_id != order_id):
+            raise ShopError(422, "idempotency_key_reused", topup_id=row.id)
+        return topup_json(row), False
 
     async def attach_operator_payment(self, topup_id: str, operator_payment_id: str) -> dict:
         async with self.engine.begin() as conn:
@@ -253,51 +278,56 @@ class Shop:
         re-evaluates `balance_cents >= amount` against the new balance and fails, which
         rolls back its order update too.
         """
+        # One connection for the whole operation. The error paths read the current state
+        # on the same connection: taking a second pool connection while holding this one
+        # deadlocks the pool under load (every request holds one and waits for another);
+        # tests/test_load.py::test_200_parallel_payments_no_overdraft caught exactly that.
+        # Leaving the `connect()` block without commit rolls back.
         async with self.engine.connect() as conn:
-            async with conn.begin() as tx:
-                order = (
+            order = (
+                await conn.execute(
+                    text(
+                        "UPDATE orders SET status = 'paid', paid_at = now() "
+                        "WHERE id = :o AND customer_id = :c AND status = 'unpaid' RETURNING *"
+                    ),
+                    {"o": order_id, "c": customer_id},
+                )
+            ).first()
+            if order is None:
+                existing = (
                     await conn.execute(
-                        text(
-                            "UPDATE orders SET status = 'paid', paid_at = now() "
-                            "WHERE id = :o AND customer_id = :c AND status = 'unpaid' RETURNING *"
-                        ),
+                        text("SELECT status FROM orders WHERE id = :o AND customer_id = :c"),
                         {"o": order_id, "c": customer_id},
                     )
                 ).first()
-                if order is None:
-                    existing = (
-                        await conn.execute(
-                            text("SELECT status FROM orders WHERE id = :o AND customer_id = :c"),
-                            {"o": order_id, "c": customer_id},
-                        )
-                    ).first()
-                    await tx.rollback()
-                    if existing is None:
-                        raise ShopError(404, "order_not_found")
-                    raise ShopError(409, "already_paid")
-                balance = (
-                    await conn.execute(
-                        text(
-                            "UPDATE customers SET balance_cents = balance_cents - :a "
-                            "WHERE id = :c AND balance_cents >= :a RETURNING balance_cents"
-                        ),
-                        {"a": order.amount_cents, "c": customer_id},
-                    )
-                ).scalar_one_or_none()
-                if balance is None:
-                    await tx.rollback()
-                    current = await self.get_customer(customer_id)
-                    raise ShopError(
-                        409, "insufficient_funds",
-                        balance_cents=current["balance_cents"], required_cents=order.amount_cents,
-                    )
+                await conn.rollback()
+                if existing is None:
+                    raise ShopError(404, "order_not_found")
+                raise ShopError(409, "already_paid")
+            balance = (
                 await conn.execute(
                     text(
-                        "INSERT INTO ledger_entries (customer_id, kind, amount_cents, balance_after_cents, ref_id, source) "
-                        "VALUES (:c, 'order_payment', :a, :b, :ref, 'order')"
+                        "UPDATE customers SET balance_cents = balance_cents - :a "
+                        "WHERE id = :c AND balance_cents >= :a RETURNING balance_cents"
                     ),
-                    {"c": customer_id, "a": -order.amount_cents, "b": balance, "ref": order_id},
+                    {"a": order.amount_cents, "c": customer_id},
                 )
+            ).scalar_one_or_none()
+            if balance is None:
+                await conn.rollback()  # also un-marks the order
+                current = (
+                    await conn.execute(text("SELECT balance_cents FROM customers WHERE id = :c"), {"c": customer_id})
+                ).scalar_one()
+                await conn.rollback()
+                raise ShopError(409, "insufficient_funds", balance_cents=current, required_cents=order.amount_cents)
+            await conn.execute(
+                text(
+                    "INSERT INTO ledger_entries (customer_id, kind, amount_cents, balance_after_cents, ref_id, source) "
+                    "VALUES (:c, 'order_payment', :a, :b, :ref, 'order')"
+                ),
+                {"c": customer_id, "a": -order.amount_cents, "b": balance, "ref": order_id},
+            )
+            await conn.commit()
         log.info("order %s paid by %s, balance now %s", order_id, customer_id, balance)
         return {"order": order_json(order), "balance_cents": balance}
 

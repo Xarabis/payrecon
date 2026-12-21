@@ -29,9 +29,14 @@ async def reset_and_seed(app: FastAPI, initial_balance_cents: int = 100_00) -> N
         await conn.execute(text("UPDATE reconciliation_cursor SET cursor = 0"))
     await seed_if_empty(app)
     if initial_balance_cents:
-        # Go through the real flow so the ledger explains the starting balance.
-        shop, operator = app.state.shop, app.state.operator
-        topup = await shop.create_topup(DEMO_CUSTOMER, initial_balance_cents)
-        payment = await operator.create_payment(topup["id"], initial_balance_cents)
-        await shop.attach_operator_payment(topup["id"], payment["id"])
-        await operator.complete_payment(payment["id"], "succeeded", "deliver")
+        await fund_customer(app, DEMO_CUSTOMER, initial_balance_cents)
+
+
+async def fund_customer(app: FastAPI, customer_id: str, amount_cents: int) -> None:
+    """Credit a customer through the real flow (operator payment + signed webhook), so
+    the ledger explains where the money came from."""
+    shop, operator = app.state.shop, app.state.operator
+    topup, _ = await shop.create_topup(customer_id, amount_cents)
+    payment = await operator.create_payment(topup["id"], amount_cents)
+    await shop.attach_operator_payment(topup["id"], payment["id"])
+    await operator.complete_payment(payment["id"], "succeeded", "deliver")

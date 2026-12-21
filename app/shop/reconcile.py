@@ -35,7 +35,11 @@ def _parse(ts: str) -> datetime:
 
 
 class Reconciler:
-    def __init__(self, shop: Shop, operator: OperatorClient, page_size: int = 100, settle_seconds: int = 10):
+    def __init__(
+        self, shop: Shop, operator: OperatorClient, page_size: int = 100, settle_seconds: int = 10,
+        abandon_after_seconds: int = 15 * 60,
+    ):
+        self.abandon_after_seconds = abandon_after_seconds
         self.shop = shop
         self.operator = operator
         self.page_size = page_size
@@ -125,6 +129,23 @@ class Reconciler:
                                       "result": "missing_at_operator"})
                     continue
                 await apply(p)
+
+            # 3. top-ups that never got registered at the operator (operator was down
+            #    during POST /api/topups and the client never retried) are closed as failed.
+            #    If the operator did register and the customer paid, the feed pass above
+            #    still credits it: crediting does not depend on our local status.
+            async with engine.begin() as conn:
+                abandoned = (
+                    await conn.execute(
+                        text(
+                            "UPDATE topups SET status = 'failed', failure_reason = 'operator_unavailable', "
+                            "updated_at = now() WHERE status = 'pending' AND operator_payment_id IS NULL "
+                            "AND created_at < now() - make_interval(secs => :s) RETURNING id"
+                        ),
+                        {"s": self.abandon_after_seconds},
+                    )
+                ).scalars().all()
+            marked_failed.extend(abandoned)
 
             invariants = await self.shop.check_invariants()
             for v in invariants["violations"]:
