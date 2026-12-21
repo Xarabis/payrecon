@@ -26,6 +26,7 @@ class CompletePayment(BaseModel):
     outcome: str = "succeeded"
     webhook: str = "deliver"  # deliver | drop | delay | duplicate
     delay_seconds: int | None = None
+    background: bool = False  # send deliver/duplicate webhooks after answering
 
 
 @router.post("/payments")
@@ -53,7 +54,9 @@ async def get_payment(payment_id: str, request: Request):
 @router.post("/payments/{payment_id}/complete")
 async def complete_payment(payment_id: str, body: CompletePayment, request: Request):
     try:
-        return await _op(request).complete_payment(payment_id, body.outcome, body.webhook, body.delay_seconds)
+        return await _op(request).complete_payment(
+            payment_id, body.outcome, body.webhook, body.delay_seconds, body.background
+        )
     except OperatorError as e:
         return _err(e)
 

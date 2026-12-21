@@ -116,7 +116,8 @@ class MockOperator:
         }
 
     async def complete_payment(
-        self, payment_id: str, outcome: str, webhook: str, delay_seconds: int | None = None
+        self, payment_id: str, outcome: str, webhook: str, delay_seconds: int | None = None,
+        background: bool = False,
     ) -> dict:
         """Customer finished checkout. Outcome is final; webhook mode controls the notification."""
         if outcome not in ("succeeded", "failed"):
@@ -147,7 +148,7 @@ class MockOperator:
                     raise OperatorError(404, "payment_not_found")
                 raise OperatorError(409, "payment_already_final")
         payment = _payment_json(row)
-        await self._dispatch(payment, webhook, delay_seconds)
+        await self._dispatch(payment, webhook, delay_seconds, background)
         return payment
 
     # ---------- webhooks ----------
@@ -172,7 +173,13 @@ class MockOperator:
             {k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in r.items()} for r in rows
         ]
 
-    async def _dispatch(self, payment: dict, mode: str, delay_seconds: int | None) -> None:
+    async def _dispatch(self, payment: dict, mode: str, delay_seconds: int | None, background: bool = False) -> None:
+        """background=True: answer the API call first and send deliver/duplicate webhooks
+        afterwards, like a real operator. Default False keeps the demo deterministic: when
+        /complete returns, an immediate webhook has already been processed."""
+        if background and mode in ("deliver", "duplicate"):
+            self._spawn(self._dispatch(payment, mode, delay_seconds, False))
+            return
         if mode == "drop":
             await self._record(payment["id"], mode, "dropped")
             log.info("webhook for %s dropped on purpose", payment["id"])

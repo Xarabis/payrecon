@@ -145,3 +145,45 @@ async def test_stop_finishes_sent_ops_and_sends_no_more(client):
     assert s["not_recovered"] == 0 and s["balance_ok"] and s["ledger_ok"] and s["double_charges"] == 0
     await asyncio.sleep(0.3)
     assert (await client.get(f"/api/optest/runs/{run_id}")).json()["counters"]["sent_total"] == c["sent_total"]
+
+
+async def test_slot_is_freed_after_api_response_not_after_webhook(client):
+    """concurrency 1, four top-ups whose webhooks are delayed by 2 s. If the slot waited for
+    the webhook, sending would take ~8 s; it must finish well before the first webhook."""
+    r = await client.post("/api/optest/runs", json={
+        "mode": "topups", "topups": 4, "concurrency": 1,
+        "faults": {"topup": {"webhook_delay": 100, "delay_seconds": 2}}})
+    run = await _wait(client, r.json()["run_id"])
+    s = run["summary"]
+    assert run["status"] == "done" and s["recovered"] == 4 and s["balance_ok"], run
+    assert s["submit_duration_ms"] < 2000, s
+    assert s["complete_duration_ms"] >= 2000
+    assert s["sending_started_at"] < s["all_submitted_at"] <= s["last_completed_at"]
+
+
+async def test_durations_reported_for_purchases(client):
+    r = await client.post("/api/optest/runs", json={"mode": "purchases", "purchases": 20, "concurrency": 5})
+    s = (await _wait(client, r.json()["run_id"]))["summary"]
+    assert 0 < s["submit_duration_ms"] <= s["complete_duration_ms"]
+
+
+async def test_slot_does_not_wait_for_a_slow_normal_webhook(app, client):
+    """No faults, but the shop takes 1 s to process each webhook. With concurrency 1 the
+    three top-ups must all be submitted before the first webhook is processed."""
+    shop = app.state.shop
+    real = shop.apply_operator_status
+
+    async def slow(**kw):
+        if kw.get("source") == "webhook":
+            await asyncio.sleep(1)
+        return await real(**kw)
+
+    shop.apply_operator_status = slow
+    try:
+        r = await client.post("/api/optest/runs", json={"mode": "topups", "topups": 3, "concurrency": 1})
+        s = (await _wait(client, r.json()["run_id"]))["summary"]
+    finally:
+        shop.apply_operator_status = real
+    assert s["done_immediately"] == 3 and s["credited_by_webhook"] == 3 and s["balance_ok"], s
+    assert s["submit_duration_ms"] < 1000, s
+    assert s["complete_duration_ms"] >= 1000

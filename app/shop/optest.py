@@ -171,6 +171,15 @@ class OpTestRun:
         self.waiting: dict[str, float] = {}  # top-up op_id -> deadline (loop time)
         self.final: dict | None = None
         self._t0: dict[str, float] = {}
+        # Two durations, both from the moment the first operation is sent:
+        # submit = every operation sent and its API calls answered (slots all free);
+        # complete = the last operation reached a final state (incl. webhooks, reconciliation).
+        self.t_send_start: float | None = None
+        self.t_submitted: float | None = None
+        self.t_last_final: float | None = None
+        self.sending_started_at: str | None = None
+        self.all_submitted_at: str | None = None
+        self.last_completed_at: str | None = None
 
     # ---------- bookkeeping ----------
 
@@ -180,7 +189,9 @@ class OpTestRun:
             op["result"] = result
         if state in FINAL_STATES:
             op["finished_at"] = _now()
-            op["latency_ms"] = round((time.perf_counter() - self._t0[op["op_id"]]) * 1000, 1)
+            now = time.perf_counter()
+            op["latency_ms"] = round((now - self._t0[op["op_id"]]) * 1000, 1)
+            self.t_last_final, self.last_completed_at = now, op["finished_at"]
         self.seq += 1
         self.events.append({
             "seq": self.seq, "ts": _now(), "op_id": op["op_id"], "kind": op["kind"],
@@ -218,6 +229,11 @@ class OpTestRun:
             "p50_ms": _pct(lat, 50),
             "p95_ms": _pct(lat, 95),
             "latency_by_kind": by_kind,
+            "sending_started_at": self.sending_started_at,
+            "all_submitted_at": self.all_submitted_at,
+            "last_completed_at": self.last_completed_at if self.finished_at else None,
+            "submit_duration_ms": self._ms(self.t_submitted),
+            "complete_duration_ms": self._ms(self.t_last_final) if self.finished_at else None,
             # Filled from the database when the run finishes; null while running.
             "double_charges": None, "double_credits": None, "balance_ok": None, "ledger_ok": None,
             "balance_cents": None, "expected_balance_cents": None,
@@ -225,6 +241,11 @@ class OpTestRun:
         if self.final:
             s.update(self.final)
         return s
+
+    def _ms(self, t: float | None) -> float | None:
+        if t is None or self.t_send_start is None:
+            return None
+        return round((t - self.t_send_start) * 1000, 1)
 
     def view(self) -> dict:
         return {"run_id": self.run_id, "status": self.status, "phase": self.phase, "customer_id": self.customer_id,
@@ -241,6 +262,7 @@ class OpTestRun:
             watcher = asyncio.create_task(self._watch())
             sem = asyncio.Semaphore(self.plan["concurrency"])
             tasks = []
+            self.t_send_start, self.sending_started_at = time.perf_counter(), _now()
             for spec in self.sequence:
                 await sem.acquire()
                 if self.stop_requested:
@@ -250,9 +272,10 @@ class OpTestRun:
                 tasks.append(asyncio.create_task(self._run_op(op, sem)))
             self.phase = "Досчитываю отправленные операции"
             await asyncio.gather(*tasks)
+            self.t_submitted, self.all_submitted_at = time.perf_counter(), _now()
             self.launch_done = True
             if self.waiting:
-                self.phase = "Жду восстановления пополнений (сверка или задержанный вебхук)"
+                self.phase = "Все заявки отправлены, жду вебхуки и сверку"
             await watcher
             self.phase = "Проверяю баланс и журнал"
             await self._recheck_not_recovered()
@@ -390,33 +413,46 @@ class OpTestRun:
         self.emit(op, "processing", "заявка создана, покупатель платит у оператора")
 
         mode = WEBHOOK_MODE[op["fault"]]
+        # background=True: the operator answers right away and sends the webhook on its own,
+        # so the concurrency slot is freed as soon as the API calls are answered.
         code, res = await self._post(
             f"/mock/operator/payments/{op['operator_payment_id']}/complete",
-            {"outcome": "succeeded", "webhook": mode, "delay_seconds": self.plan["delay_seconds"]}, {})
+            {"outcome": "succeeded", "webhook": mode, "delay_seconds": self.plan["delay_seconds"],
+             "background": True}, {})
         if code != 200:
             self.emit(op, "not_recovered", f"оператор не подтвердил платёж: {code} {res.get('error', '')}")
             return
         topup = await self.app.state.shop.get_topup(op["topup_id"])
         if topup["credited"]:
-            op["credited_via"] = topup["credited_via"]
-            if op["fault"] == "webhook_duplicate":
-                op["had_fault"] = True
-                self.emit(op, "fault", "вебхук доставлен дважды")
-                self.emit(op, "done", "зачислено один раз, дубль проигнорирован")
-            else:
-                self.emit(op, "done", "зачислено по вебхуку")
+            self._credited(op, topup["credited_via"])
             return
-        op["had_fault"] = True
         if op["fault"] == "webhook_lost":
+            op["had_fault"] = True
             self.emit(op, "fault", "вебхук потерян")
             self.emit(op, "recovering", "ждём плановую сверку")
         elif op["fault"] == "webhook_delay":
+            op["had_fault"] = True
             self.emit(op, "fault", f"вебхук задержан на {self.plan['delay_seconds']} с")
             self.emit(op, "recovering", "ждём задержанный вебхук или плановую сверку")
-        else:
-            self.emit(op, "fault", "вебхук не дошёл (сбой не планировался)")
-            self.emit(op, "recovering", "ждём плановую сверку")
+        else:  # deliver/duplicate: the webhook is on its way; stay in "processing"
+            self.emit(op, "processing", "оператор подтвердил оплату, ждём вебхук")
         self.waiting[op["op_id"]] = asyncio.get_running_loop().time() + self.plan["recovery_timeout_seconds"]
+        # The slot is released by the caller right after this returns.
+
+    def _credited(self, op: dict, via: str) -> None:
+        """Final transition once the database shows the top-up credited."""
+        op["credited_via"] = via
+        how = "сверкой" if via == "reconciliation" else "вебхуком"
+        if op["state"] == "recovering":
+            self.emit(op, "done", f"восстановлено: зачислено {how}")
+        elif op["fault"] == "webhook_duplicate":
+            op["had_fault"] = True
+            self.emit(op, "fault", "вебхук доставлен дважды")
+            self.emit(op, "done", "зачислено один раз, дубль проигнорирован")
+        elif via == "reconciliation":  # the webhook was meant to arrive but reconciliation got there first
+            self.emit(op, "done", "зачислено сверкой раньше вебхука")
+        else:
+            self.emit(op, "done", "зачислено по вебхуку")
 
     async def _watch(self) -> None:
         loop = asyncio.get_running_loop()
@@ -432,15 +468,17 @@ class OpTestRun:
                     ).all()
                 for r in rows:
                     op = self.ops[by_topup[r.id]]
-                    op["credited_via"] = r.credited_via
                     self.waiting.pop(op["op_id"], None)
-                    via = "сверкой" if r.credited_via == "reconciliation" else "вебхуком"
-                    self.emit(op, "done", f"восстановлено: зачислено {via}")
+                    self._credited(op, r.credited_via)
                 now = loop.time()
                 for op_id, deadline in list(self.waiting.items()):
                     if now > deadline:
                         self.waiting.pop(op_id)
-                        self.emit(self.ops[op_id], "not_recovered",
+                        op = self.ops[op_id]
+                        if op["state"] == "processing":
+                            op["had_fault"] = True
+                            self.emit(op, "fault", "вебхук не дошёл (сбой не планировался)")
+                        self.emit(op, "not_recovered",
                                   f"не восстановлено за {self.plan['recovery_timeout_seconds']} с")
             elif self.launch_done:
                 return
