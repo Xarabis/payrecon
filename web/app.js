@@ -759,7 +759,9 @@ $("#ot-form").addEventListener("submit", async (ev) => {
       const c = st.counters || {};
       const label = { running: "идёт", stopping: "отправка остановлена, досчитываем отправленные", done: "завершён", stopped: "остановлен", failed: "ошибка" }[st.status] || st.status;
       $("#ot-status").textContent = `Прогон ${label} · ${clock(Date.now() - started)} · отправлено ${c.sent_total ?? 0} из ${c.planned ?? "—"}` +
-        (c.not_sent ? `, не отправлено ${c.not_sent}` : "") + (st.phase ? ` · ${st.phase}` : "");
+        (c.not_sent ? `, не отправлено ${c.not_sent}` : "") +
+        (st.status === "running" && st.summary?.submit_duration_ms != null ? ` · все заявки отправлены за ${secs(st.summary.submit_duration_ms)}, ждём вебхуки и сверку` : "") +
+        (st.phase ? ` · ${st.phase}` : "");
       // Ждём, пока сервер закончит и события догоним до конца
       if (!["running", "stopping"].includes(st.status) && !st.has_more) break;
     } else if (++misses >= 10) {
@@ -780,6 +782,9 @@ $("#ot-stop").addEventListener("click", async (ev) => {
   const r = await api("POST", `/api/optest/runs/${enc(runId)}/stop`);
   if (!r.ok) { ev.currentTarget.disabled = false; $("#ot-status").textContent = `Остановить не удалось: ${errText(r)}.`; }
 });
+
+// Длительность в секундах с одной цифрой после запятой: 3,5 с
+const secs = (ms) => (ms == null ? null : `${(ms / 1000).toLocaleString("ru-RU", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} с`);
 
 function renderSummary(st) {
   const s = st.summary || {};
@@ -806,7 +811,9 @@ function renderSummary(st) {
       cell("Не восстановлены", s.not_recovered),
       cell("Штатные отказы", s.rejected_expected),
       cell("Двойных списаний / зачислений", `${s.double_charges ?? "—"} / ${s.double_credits ?? "—"}`),
-      cell("Зачислено: вебхук / сверка", `${s.credited_by_webhook ?? "—"} / ${s.credited_by_reconciliation ?? "—"}`)),
+      cell("Зачислено: вебхук / сверка", `${s.credited_by_webhook ?? "—"} / ${s.credited_by_reconciliation ?? "—"}`),
+      cell("Все заявки отправлены и получили ответ API за", secs(s.submit_duration_ms)),
+      cell("Последняя операция завершилась через", secs(s.complete_duration_ms))),
     faultRows.length ? el("table", {},
       el("thead", {}, el("tr", {}, el("th", {}, "Сбой"), el("th", { class: "num" }, stopped ? "Назначено среди отправленных" : "Назначено"), el("th", { class: "num" }, "Фактически"))),
       el("tbody", {}, faultRows.map((k) => el("tr", {}, el("td", {}, FAULT_RU[k] || k), el("td", { class: "num" }, fa[k] ?? "—"), el("td", { class: "num" }, fx[k] ?? "—"))))) : null,
