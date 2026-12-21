@@ -3,97 +3,160 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Магазин: баланс и оплата</title>
+  <title>Оформление заказа</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
   <header class="top">
-    <div>
-      <h1>Внутренний баланс</h1>
-      <p class="muted">Покупатель <code id="customer-id">cust_1</code></p>
-    </div>
-    <div class="balance">
-      <span class="muted">Доступно</span>
-      <strong id="balance">—</strong>
-    </div>
+    <a class="brand" href="#checkout">Магазин</a>
+    <nav>
+      <a href="#checkout" data-view="checkout">Оформление</a>
+      <a href="#history" data-view="history">История</a>
+      <a href="#demo" data-view="demo" class="quiet">Демо для проверяющего</a>
+      <span class="balance">Баланс <strong id="balance">—</strong></span>
+      <button type="button" class="link" id="topup-link">Пополнить</button>
+    </nav>
   </header>
 
-  <div id="api-error" class="banner error" hidden></div>
+  <div id="api-error" class="banner" role="alert" hidden></div>
 
-  <main class="grid">
-    <!-- Пополнение -->
-    <section class="card" id="topup">
-      <h2>Пополнение</h2>
-      <form id="topup-form" class="row">
-        <label>Сумма, $
-          <input id="topup-amount" type="number" min="1" max="10000" step="0.01" value="100" required>
-        </label>
-        <button type="submit" class="primary">Пополнить</button>
-      </form>
+  <!-- ============ Оформление заказа ============ -->
+  <main id="view-checkout" class="view checkout">
+    <section class="orders">
+      <h1>Оформление заказа</h1>
+      <h2 class="label">Ваши заказы</h2>
+      <ul id="orders" class="orders-list" role="radiogroup" aria-label="Заказы"></ul>
+    </section>
 
-      <div id="checkout" class="checkout" hidden>
-        <div class="checkout-head">
-          <span>Платёж <code id="checkout-id"></code></span>
-          <span id="checkout-status" class="badge"></span>
-        </div>
-        <p id="checkout-hint" class="muted small"></p>
+    <aside class="summary" aria-live="polite">
+      <h2 class="label">Заказ</h2>
+      <p id="sum-title" class="sum-title">Выберите заказ</p>
+      <dl class="totals">
+        <dt>Сумма заказа</dt><dd id="sum-amount">—</dd>
+        <dt>На балансе</dt><dd id="sum-balance">—</dd>
+        <dt class="total">К оплате</dt><dd class="total" id="sum-due">—</dd>
+      </dl>
+      <button type="button" id="main-btn" class="primary" disabled>Оплатить</button>
+      <p id="sum-note" class="note"></p>
+      <div id="sum-status" class="status" hidden></div>
 
-        <div id="operator-panel" class="operator">
-          <p class="small"><strong>Платёжная форма оператора (мок).</strong> Выберите исход и судьбу вебхука:</p>
-          <div class="buttons">
-            <button data-outcome="succeeded" data-webhook="deliver">Оплатить, вебхук дошёл</button>
-            <button data-outcome="succeeded" data-webhook="drop">Оплатить, вебхук потерян</button>
-            <button data-outcome="succeeded" data-webhook="delay">Оплатить, вебхук задержан</button>
-            <button data-outcome="failed" data-webhook="deliver" class="danger">Отказ банка</button>
-          </div>
-        </div>
+      <div id="pending" class="pending" hidden>
+        <h2 class="label">Незавершённые пополнения</h2>
+        <ul id="pending-list" class="plain"></ul>
       </div>
-    </section>
-
-    <!-- Заказы -->
-    <section class="card" id="orders">
-      <h2>Заказы</h2>
-      <ul id="orders-list" class="list"></ul>
-      <div id="pay-result" class="result" hidden></div>
-    </section>
-
-    <!-- Сверка -->
-    <section class="card" id="reconcile">
-      <h2>Сверка с оператором</h2>
-      <p class="muted small">Запрашивает операции у оператора напрямую (не через вебхуки) и зачисляет пропущенные пополнения.</p>
-      <button id="reconcile-btn" class="primary">Запустить сверку</button>
-      <div id="reconcile-result" class="result" hidden></div>
-    </section>
-
-    <!-- Проверка гонки -->
-    <section class="card" id="race">
-      <h2>Проверка: две оплаты одновременно</h2>
-      <p class="muted small">Сбрасывает демо-данные (баланс $100, два заказа по $80) и отправляет обе оплаты параллельно. Ожидается: одна принята, вторая отклонена из‑за нехватки средств.</p>
-      <button id="race-btn">Запустить проверку</button>
-      <div id="race-result" class="result" hidden></div>
-    </section>
-
-    <!-- Пополнения -->
-    <section class="card wide" id="topups">
-      <h2>Пополнения</h2>
-      <table>
-        <thead><tr><th>Создано</th><th>Платёж</th><th class="num">Сумма</th><th>Статус</th><th>Зачислено</th></tr></thead>
-        <tbody id="topups-body"></tbody>
-      </table>
-      <div id="late-result" class="result" hidden></div>
-    </section>
-
-    <!-- История -->
-    <section class="card wide" id="history">
-      <h2>История баланса</h2>
-      <p class="muted small">Каждая строка изменила баланс. Пометка <span class="badge recovered">восстановлено сверкой</span> значит, что вебхук не дошёл и операцию нашла сверка.</p>
-      <table>
-        <thead><tr><th>Когда</th><th>Операция</th><th>Источник</th><th class="num">Сумма</th><th class="num">Остаток после</th></tr></thead>
-        <tbody id="ledger-body"></tbody>
-      </table>
-    </section>
+    </aside>
   </main>
+
+  <!-- ============ История ============ -->
+  <main id="view-history" class="view page" hidden>
+    <h1>История</h1>
+    <p class="muted">Доступно <strong id="h-balance">—</strong>. Каждая строка ниже изменила баланс.</p>
+    <table>
+      <thead><tr><th>Когда</th><th>Операция</th><th>Как зачислено</th><th class="num">Сумма</th><th class="num">Остаток после</th></tr></thead>
+      <tbody id="ledger"></tbody>
+    </table>
+
+    <h2 class="section">Пополнения</h2>
+    <table>
+      <thead><tr><th>Создано</th><th class="num">Сумма</th><th>Для заказа</th><th>Статус</th><th>Зачислено</th></tr></thead>
+      <tbody id="h-topups"></tbody>
+    </table>
+
+    <h2 class="section">Заказы</h2>
+    <table>
+      <thead><tr><th>Заказ</th><th class="num">Сумма</th><th>Статус</th></tr></thead>
+      <tbody id="h-orders"></tbody>
+    </table>
+  </main>
+
+  <!-- ============ Демо для проверяющего ============ -->
+  <main id="view-demo" class="view page" hidden>
+    <h1>Демо для проверяющего</h1>
+    <p class="muted">Технические инструменты. Переход сюда и обратно не меняет баланс и выбранный заказ.</p>
+
+    <h2 class="section">1. Платежи: магазин и оператор</h2>
+    <p class="muted small">Выберите платёж, затем завершите его у оператора с нужной судьбой вебхука или пришлите вебхук повторно.</p>
+    <table>
+      <thead><tr><th></th><th>Пополнение</th><th>Платёж у оператора</th><th class="num">Сумма</th><th>У оператора</th><th>В магазине</th><th>Зачислено</th></tr></thead>
+      <tbody id="d-payments"></tbody>
+    </table>
+    <div class="toolbar">
+      <span id="d-selected" class="muted small">Платёж не выбран</span>
+      <label>Исход
+        <select id="d-outcome"><option value="succeeded">успех</option><option value="failed">отказ</option></select>
+      </label>
+      <label>Вебхук
+        <select id="d-webhook">
+          <option value="deliver">доставить сразу</option>
+          <option value="drop">потерять</option>
+          <option value="delay">задержать на 30 с</option>
+          <option value="duplicate">доставить дважды</option>
+        </select>
+      </label>
+      <button type="button" id="d-complete" disabled>Завершить у оператора</button>
+      <button type="button" id="d-redeliver" disabled>Прислать вебхук повторно</button>
+    </div>
+    <div class="toolbar">
+      <label>Новая заявка, $ <input id="d-new-amount" type="number" min="0.01" step="0.01" value="10"></label>
+      <button type="button" id="d-new">Создать заявку без оплаты</button>
+    </div>
+    <div id="d-pay-result" class="status" hidden></div>
+
+    <h2 class="section">2. Сверка с оператором</h2>
+    <p class="muted small">Запрашивает операции у оператора напрямую, без вебхуков, и зачисляет пропущенные пополнения.</p>
+    <button type="button" id="d-reconcile">Запустить сверку</button>
+    <div id="d-recon-result" class="status" hidden></div>
+    <table>
+      <thead><tr><th>Запуск</th><th>Как</th><th class="num">Проверено</th><th>Восстановлено</th><th>Аномалии</th></tr></thead>
+      <tbody id="d-runs"></tbody>
+    </table>
+
+    <h2 class="section">3. Журнал вебхуков</h2>
+    <table>
+      <thead><tr><th>Получен</th><th>Платёж</th><th>Событие</th><th>Подпись</th><th>Результат</th></tr></thead>
+      <tbody id="d-webhooks"></tbody>
+    </table>
+
+    <h2 class="section">4. Две оплаты по $80 одновременно</h2>
+    <p class="muted small">На отдельном тестовом покупателе: баланс $100, два заказа по $80, обе оплаты уходят из браузера параллельно. Ожидается: одна принята, вторая отклонена, остаток $20. Ваш баланс и заказы не меняются.</p>
+    <button type="button" id="d-race">Запустить проверку</button>
+    <div id="d-race-result" class="status" hidden></div>
+
+    <h2 class="section">5. Время ответа под нагрузкой</h2>
+    <p class="muted small">Сервер шлёт себе настоящие параллельные запросы на оплату на отдельном покупателе и замеряет время ответа на каждом уровне. Все оплаты одного покупателя проходят через одну строку баланса и выстраиваются в очередь, поэтому время растёт примерно линейно: это цена корректного списания. Разные покупатели друг друга не ждут. Нагрузка с одной машины: цифры показывают форму зависимости, а не предельную пропускную способность. По оси X уровни идут равными шагами, шкала не линейная.</p>
+    <div class="toolbar">
+      <label>Уровни параллельности <input id="d-levels" type="text" value="1,10,25,50,100,200"></label>
+      <button type="button" id="d-load">Запустить замер</button>
+    </div>
+    <div id="d-load-result" class="status" hidden></div>
+    <div id="chart" class="chart" hidden></div>
+    <table id="load-table" hidden>
+      <thead><tr><th class="num">Параллельно</th><th class="num">p50, мс</th><th class="num">p95, мс</th><th class="num">max, мс</th><th class="num">Принято</th><th class="num">Отклонено</th><th class="num">Ошибки</th><th>Баланс сошёлся</th></tr></thead>
+      <tbody id="load-body"></tbody>
+    </table>
+
+    <h2 class="section">6. Сброс</h2>
+    <p class="muted small">Стирает все данные и возвращает демо-состояние: баланс $100, заказы не оплачены.</p>
+    <button type="button" id="d-reset" class="danger">Сбросить все данные</button>
+  </main>
+
+  <!-- ============ Форма мок-оператора ============ -->
+  <dialog id="pay-dialog" aria-labelledby="pay-title">
+    <form method="dialog" id="pay-form">
+      <p class="label">Mock Pay · тестовый платёжный оператор</p>
+      <h2 id="pay-title">Пополнение баланса</h2>
+      <label class="field" id="pay-amount-wrap">Сумма, $
+        <input id="pay-amount" type="number" min="0.01" max="10000" step="0.01" required>
+      </label>
+      <p id="pay-fixed" class="amount-fixed" hidden></p>
+      <p id="pay-error" class="error" hidden></p>
+      <div class="dialog-actions">
+        <button type="submit" id="pay-confirm" class="primary">Подтвердить пополнение</button>
+        <button type="button" id="pay-cancel" class="link">Отмена</button>
+      </div>
+    </form>
+  </dialog>
 
   <script src="app.js"></script>
 </body>
