@@ -176,6 +176,8 @@ class OpTestRun:
         # complete = the last operation reached a final state (incl. webhooks, reconciliation).
         self.t_send_start: float | None = None
         self.t_submitted: float | None = None
+        self.t_last_response: float | None = None
+        self.last_response_at: str | None = None
         self.t_last_final: float | None = None
         self.sending_started_at: str | None = None
         self.all_submitted_at: str | None = None
@@ -272,7 +274,10 @@ class OpTestRun:
                 tasks.append(asyncio.create_task(self._run_op(op, sem)))
             self.phase = "Досчитываю отправленные операции"
             await asyncio.gather(*tasks)
-            self.t_submitted, self.all_submitted_at = time.perf_counter(), _now()
+            # "All submitted" = the last API response, not the moment gather() returned:
+            # every op's final state is recorded after its own last response, so this can
+            # never come later than "last completed".
+            self.t_submitted, self.all_submitted_at = self.t_last_response, self.last_response_at
             self.launch_done = True
             if self.waiting:
                 self.phase = "Все заявки отправлены, жду вебхуки и сверку"
@@ -356,6 +361,8 @@ class OpTestRun:
             return r.status_code, body
         except httpx.HTTPError as exc:
             return 0, {"error": type(exc).__name__}
+        finally:
+            self.t_last_response, self.last_response_at = time.perf_counter(), _now()
 
     async def _purchase(self, op: dict) -> None:
         self.emit(op, "sent", "запрос оплаты отправлен")
