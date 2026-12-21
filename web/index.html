@@ -13,7 +13,7 @@
     <nav>
       <a href="#checkout" data-view="checkout">Оформление</a>
       <a href="#history" data-view="history">История</a>
-      <a href="#demo" data-view="demo" class="quiet">Демо для проверяющего</a>
+      <a href="#demo" data-view="demo" class="quiet">Тест операций</a>
       <span class="balance">Баланс <strong id="balance">—</strong></span>
       <button type="button" class="link" id="topup-link">Пополнить</button>
     </nav>
@@ -67,124 +67,101 @@
     </table>
   </main>
 
-  <!-- ============ Демо для проверяющего ============ -->
-  <main id="view-demo" class="view page" hidden>
-    <h1>Демо для проверяющего</h1>
-    <p class="muted">Сценарии идут на отдельных тестовых покупателях: баланс и заказы покупателя они не меняют.</p>
+  <!-- ============ Тест операций ============ -->
+  <main id="view-demo" class="view page wide" hidden>
+    <h1>Тест операций</h1>
+    <p class="muted">Прогон идёт на отдельном тестовом покупателе с собственными заказами и деньгами: баланс и заказы покупателя он не меняет.</p>
+    <p id="sched" class="small sched">Расписание сверки загружается…</p>
 
-    <!-- Сценарий: потерянный вебхук -->
-    <section class="scenario">
-      <h2>Проверить потерянный вебхук</h2>
-      <p class="muted small">Оператор подтверждает пополнение на $10, но вебхук теряется. Магазин ничего не делает вручную: платёж должна найти плановая автосверка. Потом оператор присылает тот же вебхук с опозданием.</p>
-      <p id="sched" class="small sched">Расписание сверки загружается…</p>
-      <button type="button" id="lw-run">Запустить сценарий</button>
-      <ol id="lw-steps" class="steps" hidden>
-        <li data-step="1"><span class="mark" aria-hidden="true"></span><span class="txt">Оператор подтвердил платёж</span></li>
-        <li data-step="2"><span class="mark" aria-hidden="true"></span><span class="txt">Вебхук не дошёл, магазин ждёт</span></li>
-        <li data-step="3"><span class="mark" aria-hidden="true"></span><span class="txt">Автосверка нашла и зачислила платёж</span></li>
-        <li data-step="4"><span class="mark" aria-hidden="true"></span><span class="txt">Поздний вебхук получен</span></li>
-      </ol>
-      <p id="lw-result" class="result-line" hidden></p>
-    </section>
+    <form id="ot-form" class="ot-form" novalidate>
+      <fieldset class="seg">
+        <legend>Что проверяем</legend>
+        <label><input type="radio" name="ot-mode" value="purchases" checked> Покупки</label>
+        <label><input type="radio" name="ot-mode" value="topups"> Пополнения</label>
+        <label><input type="radio" name="ot-mode" value="mixed"> Смешанный запуск</label>
+      </fieldset>
 
-    <!-- Сценарий: проверка сбоев -->
-    <section class="scenario">
-      <h2>Проверка сбоев</h2>
-      <p class="muted small">20 тестовых пополнений подтверждаются у оператора, часть уведомлений мок по-настоящему теряет или задерживает. Затем автосверка восстанавливает пропущенное.</p>
-      <div class="toolbar">
-        <fieldset class="seg">
-          <legend>Тип сбоя</legend>
-          <label><input type="radio" name="fc-fault" value="drop" checked> Потеря вебхука</label>
-          <label><input type="radio" name="fc-fault" value="delay"> Задержка на 10 с</label>
-        </fieldset>
-        <fieldset class="seg">
-          <legend>Доля уведомлений со сбоем</legend>
-          <label><input type="radio" name="fc-ratio" value="0"> 0%</label>
-          <label><input type="radio" name="fc-ratio" value="25" checked> 25%</label>
-          <label><input type="radio" name="fc-ratio" value="50"> 50%</label>
-          <label><input type="radio" name="fc-ratio" value="100"> 100%</label>
-        </fieldset>
-        <button type="button" id="fc-run">Запустить проверку</button>
+      <div class="ot-row">
+        <label id="ot-total-wrap">Всего операций <input id="ot-total" type="number" min="1" max="5000" step="1" value="200" inputmode="numeric"></label>
+        <label id="ot-purchases-wrap" hidden>Покупок <input id="ot-purchases" type="number" min="0" max="5000" step="1" value="100" inputmode="numeric"></label>
+        <label id="ot-topups-wrap" hidden>Пополнений <input id="ot-topups" type="number" min="0" max="5000" step="1" value="100" inputmode="numeric"></label>
+        <label>Одновременно <input id="ot-concurrency" type="number" min="1" max="500" step="1" value="50" inputmode="numeric"></label>
+        <span id="ot-total-note" class="muted small"></span>
       </div>
-      <p id="fc-progress" class="progress small" hidden></p>
-      <dl id="fc-summary" class="summary-grid" hidden></dl>
-      <p id="fc-result" class="result-line" hidden></p>
-    </section>
 
-    <!-- Замер нагрузки -->
-    <section class="scenario">
-      <h2>Время ответа под нагрузкой</h2>
-      <p class="muted small">Сервер отправляет себе настоящие одновременные запросы на оплату на отдельном покупателе. Денег у него ровно на половину заказов, поэтому половина запросов должна получить отказ по нехватке средств: это ожидаемо, а не ошибка. Все оплаты одного покупателя проходят через одну строку баланса и встают в очередь, поэтому время растёт примерно линейно.</p>
-      <div class="toolbar">
-        <fieldset class="seg">
-          <legend>Набор</legend>
-          <label><input type="radio" name="lt-preset" value="quick" checked> Быстрый: до 50</label>
-          <label><input type="radio" name="lt-preset" value="extended"> Расширенный: до 200</label>
+      <div class="ot-faults">
+        <fieldset id="ot-f-purchase" class="faults">
+          <legend>Сбои покупок, % от покупок</legend>
+          <label>Временный сбой до списания <input id="f-transient" type="number" min="0" max="100" step="1" value="10"></label>
+          <label>Потеря ответа после списания <input id="f-lostresp" type="number" min="0" max="100" step="1" value="10"></label>
         </fieldset>
-        <button type="button" id="lt-run">Запустить замер</button>
+        <fieldset id="ot-f-topup" class="faults" hidden>
+          <legend>Сбои пополнений, % от пополнений</legend>
+          <label>Потеря вебхука <input id="f-wlost" type="number" min="0" max="100" step="1" value="10"></label>
+          <label>Задержка вебхука <input id="f-wdelay" type="number" min="0" max="100" step="1" value="10"></label>
+          <label>Задержка, с <input id="f-wdelay-s" type="number" min="1" max="60" step="1" value="10"></label>
+          <label>Повторная доставка вебхука <input id="f-wdup" type="number" min="0" max="100" step="1" value="10"></label>
+        </fieldset>
       </div>
-      <p id="lt-progress" class="progress small" hidden></p>
-      <p id="lt-error" class="result-line err" hidden></p>
-      <div id="lt-out" class="lt-out" hidden>
-        <div id="chart" class="chart"></div>
-        <dl id="lt-stats" class="stats"></dl>
+
+      <div id="ot-plan" class="ot-plan" aria-live="polite"></div>
+
+      <div class="ot-actions">
+        <button type="submit" id="ot-run" class="primary">Запустить</button>
+        <button type="button" id="ot-stop" disabled>Остановить отправку</button>
+        <span id="ot-status" class="muted small"></span>
       </div>
-      <details id="lt-table-wrap" hidden>
-        <summary>Таблица значений</summary>
+    </form>
+
+    <section id="ot-board-wrap" hidden>
+      <div id="ot-board" class="board"></div>
+      <p class="muted small">На доске последние карточки каждой колонки. Полный список ниже, по фильтру.</p>
+
+      <div id="ot-summary" class="ot-summary" hidden></div>
+
+      <details id="ot-list-wrap">
+        <summary>Полный список операций</summary>
+        <div class="toolbar">
+          <label>Состояние
+            <select id="ot-filter-state">
+              <option value="">все</option>
+              <option value="sent">отправлены</option>
+              <option value="processing">в обработке</option>
+              <option value="fault">сбой</option>
+              <option value="recovering">восстановление</option>
+              <option value="done">выполнены</option>
+              <option value="not_recovered">не восстановлены</option>
+              <option value="rejected">штатные отказы</option>
+            </select>
+          </label>
+          <label>Тип
+            <select id="ot-filter-kind"><option value="">все</option><option value="purchase">покупки</option><option value="topup">пополнения</option></select>
+          </label>
+          <button type="button" id="ot-list-load">Показать</button>
+          <span id="ot-list-count" class="muted small"></span>
+        </div>
         <table>
-          <thead><tr><th class="num">Параллельно</th><th class="num">p50, мс</th><th class="num">p95, мс</th><th class="num">max, мс</th><th class="num">Принято</th><th class="num">Отказ: нет средств</th><th class="num">Неожиданные ошибки</th><th>Баланс сошёлся</th></tr></thead>
-          <tbody id="load-body"></tbody>
+          <thead><tr><th>ID</th><th>Тип</th><th class="num">Сумма</th><th>Сбой</th><th>Состояние</th><th>Фактический результат</th></tr></thead>
+          <tbody id="ot-list"></tbody>
         </table>
+        <button type="button" id="ot-list-more" hidden>Ещё</button>
       </details>
     </section>
 
-    <!-- Диагностика -->
     <details class="diag">
-      <summary>Диагностика</summary>
-
-      <h3>Сверка</h3>
-      <p class="muted small">Инструмент проверяющего: настоящая сверка по всем покупателям, вне расписания. В сценариях выше она не нужна.</p>
-      <button type="button" id="d-reconcile">Проверить сейчас</button>
-      <div id="d-recon-result" class="status" hidden></div>
+      <summary>Технические детали</summary>
+      <h3>Запуски сверки</h3>
       <table>
-        <thead><tr><th>Запуск</th><th>Как</th><th class="num">Проверено</th><th>Восстановлено</th><th>Аномалии</th></tr></thead>
+        <thead><tr><th>Запуск</th><th>Как</th><th class="num">Проверено</th><th class="num">Восстановлено</th><th>Аномалии</th></tr></thead>
         <tbody id="d-runs"></tbody>
       </table>
-
-      <h3>Платежи покупателя у оператора и в магазине</h3>
-      <p class="muted small">Ручное управление моком для заявок покупателя: выберите заявку и завершите её у оператора с нужной судьбой вебхука.</p>
+      <h3>Журнал вебхуков</h3>
       <table>
-        <thead><tr><th></th><th>Заявка</th><th>Платёж у оператора</th><th class="num">Сумма</th><th>У оператора</th><th>В магазине</th><th>Зачислено</th></tr></thead>
-        <tbody id="d-payments"></tbody>
+        <thead><tr><th>Получен</th><th>Платёж</th><th>Событие</th><th>Подпись</th><th>Результат обработки</th></tr></thead>
+        <tbody id="d-webhooks"></tbody>
       </table>
-      <div class="toolbar">
-        <span id="d-selected" class="muted small">Заявка не выбрана</span>
-        <label>Исход
-          <select id="d-outcome"><option value="succeeded">успех</option><option value="failed">отказ</option></select>
-        </label>
-        <label>Вебхук
-          <select id="d-webhook">
-            <option value="deliver">доставить сразу</option>
-            <option value="drop">потерять</option>
-            <option value="delay">задержать на 30 с</option>
-            <option value="duplicate">доставить дважды</option>
-          </select>
-        </label>
-        <button type="button" id="d-complete" disabled>Завершить у оператора</button>
-        <button type="button" id="d-redeliver" disabled>Прислать вебхук повторно</button>
-      </div>
-      <div id="d-pay-result" class="status" hidden></div>
-
-      <details class="tech">
-        <summary>Технические детали: журнал вебхуков</summary>
-        <table>
-          <thead><tr><th>Получен</th><th>Платёж</th><th>Событие</th><th>Подпись</th><th>Результат обработки</th></tr></thead>
-          <tbody id="d-webhooks"></tbody>
-        </table>
-      </details>
-
       <h3>Сброс</h3>
-      <p class="muted small">Стирает все данные и возвращает демо-состояние: баланс $100, заказы не оплачены.</p>
+      <p class="muted small">Стирает все данные и возвращает демо-состояние покупателя: баланс $100, заказы не оплачены.</p>
       <button type="button" id="d-reset" class="danger">Сбросить все данные</button>
     </details>
   </main>

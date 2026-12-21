@@ -161,6 +161,10 @@ async function loadOperatorPayments() {
 }
 
 async function refresh() {
+  // Заявка, которую покупатель подтвердил в этой вкладке: была ли она уже зачислена до этого опроса
+  const watched = state.topups.find((t) => t.id === state.lastConfirmedId);
+  const wasCredited = watched ? watched.credited : true;
+  const before = state.balance;
   try {
     await Promise.all([loadCore(), loadOperatorPayments()]);
     $("#api-error").hidden = true;
@@ -170,15 +174,38 @@ async function refresh() {
     b.hidden = false;
     return;
   }
-  renderHeader();
+  const nowWatched = state.topups.find((t) => t.id === state.lastConfirmedId);
+  if (!wasCredited && nowWatched?.credited && state.balance > before) animateBalance(before, state.balance);
+  else renderHeader();
   const view = currentView();
   if (view === "checkout") renderCheckout();
   if (view === "history") renderHistory();
   if (view === "demo") await renderDemo();
 }
 
+let balanceAnim = null; // идёт анимация: шапку не перезаписываем
 function renderHeader() {
+  if (balanceAnim) return;
   $("#balance").textContent = state.balance === null ? "—" : money(state.balance);
+}
+
+// Перебор цифр от старого баланса к новому, ~450 мс с замедлением в конце.
+// Зовётся только после подтверждённого зачисления конкретной заявки.
+function animateBalance(from, to) {
+  const out = $("#balance");
+  if (from === null || to === null || to <= from || matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    out.textContent = money(to); return;
+  }
+  cancelAnimationFrame(balanceAnim);
+  const start = performance.now(), D = 450;
+  const step = (now) => {
+    const k = Math.min(1, (now - start) / D);
+    const eased = 1 - Math.pow(1 - k, 3);
+    out.textContent = money(Math.round(from + (to - from) * eased));
+    if (k < 1) balanceAnim = requestAnimationFrame(step);
+    else { balanceAnim = null; out.textContent = money(state.balance ?? to); }
+  };
+  balanceAnim = requestAnimationFrame(step);
 }
 
 // ---------- Оформление заказа ----------
@@ -308,7 +335,8 @@ async function pollTopup(id) {
   const r = await api("GET", `/api/topups/${enc(id)}`);
   if (r.ok) {
     const i = state.topups.findIndex((x) => x.id === id);
-    if (i >= 0) state.topups[i] = r.data;
+    // Зачисленную заявку не подменяем здесь: переход «не зачислена → зачислена» ловит refresh()
+    if (i >= 0 && !r.data.credited) state.topups[i] = r.data;
     // Итог пришёл: перечитываем баланс и заказы
     if (r.data.credited || r.data.status === "failed") { await refresh(); return; }
   }
@@ -504,23 +532,17 @@ async function renderHistory() {
     el("td", {}, el("span", { class: "tag" + (o.status === "paid" ? " ok" : "") }, ORDER_STATUS[o.status] || o.status)))) : [emptyRow(3, "Заказов нет")]));
 }
 
-// ---------- Демо для проверяющего ----------
+// ---------- Тест операций ----------
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const clock = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
 const hhmmss = (iso) => (iso ? new Date(iso).toLocaleTimeString("ru-RU") : "—");
-const reqWord = (n) => {
-  const m10 = n % 10, m100 = n % 100;
-  const w = m10 === 1 && m100 !== 11 ? "параллельный запрос" : m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14) ? "параллельных запроса" : "параллельных запросов";
-  return `${n} ${w}`;
-};
-const spinnerEl = () => el("span", { class: "spinner", "aria-hidden": "true" });
 
 async function renderDemo() {
-  await Promise.all([renderSchedule(), renderDiagnostics()]);
+  await Promise.all([renderSchedule(), renderTech()]);
 }
 
-// --- Расписание сверки ---
+// --- Расписание автосверки ---
 let schedule = null;
 async function renderSchedule() {
   const r = await api("GET", "/api/reconcile/schedule");
@@ -528,242 +550,310 @@ async function renderSchedule() {
   if (!r.ok) { schedule = null; p.textContent = "Расписание сверки недоступно."; return; }
   schedule = r.data;
   const last = schedule.last_run_at ? `Последняя: ${hhmmss(schedule.last_run_at)}${schedule.last_trigger === "manual" ? " (вручную)" : ""}.` : "Сверок ещё не было.";
-  if (schedule.interval_seconds && !schedule.next_run_at) {
-    p.textContent = `Автосверка каждые ${schedule.interval_seconds} с. ${last} Сверка идёт прямо сейчас.`;
-    return;
-  }
-  if (!schedule.interval_seconds) {
-    p.textContent = `Плановая сверка выключена. ${last} Без неё потерянный вебхук восстановит только «Проверить сейчас» в диагностике.`;
-    return;
-  }
+  if (schedule.interval_seconds && !schedule.next_run_at) { p.textContent = `Автосверка каждые ${schedule.interval_seconds} с. ${last} Сверка идёт прямо сейчас.`; return; }
+  if (!schedule.interval_seconds) { p.textContent = `Плановая сверка выключена (RECONCILE_INTERVAL_SECONDS=0): потерянные вебхуки не восстановятся. ${last}`; return; }
   const left = new Date(schedule.next_run_at).getTime() - Date.now();
-  p.textContent = `Автосверка каждые ${schedule.interval_seconds} с. ${last} Следующая: ${hhmmss(schedule.next_run_at)}${left > 0 ? ` (через ${Math.ceil(left / 1000)} с)` : ", сейчас"}.`;
+  p.textContent = `Автосверка каждые ${schedule.interval_seconds} с, без ручного запуска. ${last} Следующая: ${hhmmss(schedule.next_run_at)}${left > 0 ? ` (через ${Math.ceil(left / 1000)} с)` : ", сейчас"}.`;
 }
 setInterval(() => { if (currentView() === "demo") renderSchedule(); }, 1000);
 
-// --- Сценарий «Проверить потерянный вебхук» ---
-function setStep(n, cls, text, sub) {
-  const li = $(`#lw-steps li[data-step="${n}"]`);
-  li.className = cls;
-  const txt = li.querySelector(".txt");
-  txt.replaceChildren(text, sub ? el("span", { class: "sub" }, sub) : "");
+// --- Форма и план ---
+const FAULT_RU = {
+  none: "без сбоя",
+  transient_before_debit: "временный сбой до списания",
+  lost_response_after_debit: "потеря ответа после списания",
+  webhook_lost: "потеря вебхука",
+  webhook_delay: "задержка вебхука",
+  webhook_duplicate: "повторная доставка вебхука",
+};
+const KIND_RU = { purchase: "Покупка", topup: "Пополнение" };
+const intVal = (id) => { const v = $(id).value.trim(); return /^\d+$/.test(v) ? Number(v) : NaN; };
+const mode = () => document.querySelector("input[name=ot-mode]:checked").value;
+
+function readForm() {
+  const m = mode();
+  let purchases = 0, topups = 0;
+  if (m === "purchases") purchases = intVal("#ot-total");
+  else if (m === "topups") topups = intVal("#ot-total");
+  else { purchases = intVal("#ot-purchases"); topups = intVal("#ot-topups"); }
+  return {
+    mode: m, purchases, topups, concurrency: intVal("#ot-concurrency"),
+    faults: {
+      purchase: { transient_before_debit: intVal("#f-transient"), lost_response_after_debit: intVal("#f-lostresp") },
+      topup: { webhook_lost: intVal("#f-wlost"), webhook_delay: intVal("#f-wdelay"), delay_seconds: intVal("#f-wdelay-s"), webhook_duplicate: intVal("#f-wdup") },
+    },
+  };
 }
 
-$("#lw-run").addEventListener("click", async (ev) => {
-  const btn = ev.currentTarget;
-  if (btn.disabled) return;
-  btn.disabled = true; btn.textContent = "Сценарий идёт…";
-  const res = $("#lw-result"); res.hidden = true;
-  $("#lw-steps").hidden = false;
-  [1, 2, 3, 4].forEach((n) => setStep(n, "", $(`#lw-steps li[data-step="${n}"] .txt`).firstChild.textContent));
-  const fail = (n, text, why) => { setStep(n, "fail", text, why); res.hidden = false; res.className = "result-line err"; res.textContent = why; };
-  try {
-    setStep(1, "active", "Оператор подтверждает платёж $10.00…");
-    const r = await api("POST", "/api/demo/lost-webhook");
-    if (!r.ok) return fail(1, "Сценарий не запустился", `Сервер ответил: ${errText(r)}.`);
-    const { customer_id, topup_id, operator_payment_id } = r.data;
-    setStep(1, "done", "Оператор подтвердил платёж $10.00", `покупатель ${customer_id}, платёж ${operator_payment_id}`);
-
-    // Ждём плановую сверку. Через интервал + 30 с без результата считаем сценарий проваленным.
-    const started = Date.now();
-    const limit = ((schedule?.interval_seconds || 0) + 30) * 1000;
-    let t = null;
-    while (true) {
-      const g = await api("GET", `/api/topups/${enc(topup_id)}`);
-      if (g.ok) t = g.data;
-      if (t?.credited) break;
-      const next = schedule?.next_run_at ? Math.ceil((new Date(schedule.next_run_at) - Date.now()) / 1000) : null;
-      setStep(2, "active", "Вебхук не дошёл. Магазин ждёт: заявка «В обработке»",
-        `ждём ${clock(Date.now() - started)}` + (next !== null && next > 0 ? `, автосверка через ${next} с` : schedule?.interval_seconds ? ", автосверка идёт" : ", плановая сверка выключена"));
-      if (!schedule?.interval_seconds && Date.now() - started > 3000) {
-        return fail(2, "Вебхук не дошёл, а плановая сверка выключена", "Включите RECONCILE_INTERVAL_SECONDS или нажмите «Проверить сейчас» в диагностике.");
-      }
-      if (Date.now() - started > limit) {
-        return fail(2, "Автосверка не зачислила платёж вовремя", `Прошло ${clock(Date.now() - started)}. Проверьте журнал сверок в диагностике.`);
-      }
-      await sleep(1000);
-    }
-    setStep(2, "done", "Вебхук не дошёл. Магазин ждал", `${clock(Date.now() - started)} без уведомления`);
-    const bal1 = (await api("GET", `/api/customers/${enc(customer_id)}`)).data?.balance_cents;
-    setStep(3, "done",
-      t.credited_via === "reconciliation" ? "Зачислено сверкой: автосверка нашла платёж" : `Зачислено (${VIA[t.credited_via] || t.credited_via})`,
-      el("span", {}, el("span", { class: "amt-in" }, "+" + money(t.amount_cents)), `, ${hhmmss(t.credited_at)}, баланс ${money(bal1)}`));
-
-    setStep(4, "active", "Оператор присылает тот же вебхук с опозданием…");
-    const d = await api("POST", `/mock/operator/webhooks/${enc(operator_payment_id)}/redeliver`);
-    if (!d.ok) return fail(4, "Поздний вебхук не отправлен", `Мок ответил: ${errText(d)}.`);
-    await sleep(1200);
-    const bal2 = (await api("GET", `/api/customers/${enc(customer_id)}`)).data?.balance_cents;
-    const same = bal1 === bal2;
-    setStep(4, same ? "done" : "fail", same ? "Поздний вебхук получен. Баланс не изменился" : "Поздний вебхук изменил баланс",
-      `${money(bal1)} → ${money(bal2)}`);
-    res.hidden = false;
-    res.className = "result-line " + (same && t.credited_via === "reconciliation" ? "ok" : "err");
-    res.textContent = same && t.credited_via === "reconciliation"
-      ? "Пройдено: потерянный платёж зачислен автосверкой один раз, поздний вебхук ничего не задвоил."
-      : "Не пройдено, см. шаги выше.";
-  } finally {
-    btn.disabled = false; btn.textContent = "Запустить сценарий";
-    renderDiagnostics();
-  }
-});
-
-// --- Фоновые задания (проверка сбоев, замер) ---
-// Опрашивает задание раз в секунду; onTick получает последний ответ сервера и прошедшее время
-async function runJob(startPath, body, statusPath, onTick) {
-  const started = Date.now();
-  let r = await api("POST", startPath, body);
-  if (r.status === 409 && r.data?.job_id) r = { ok: true, data: r.data }; // уже идёт: подключаемся к нему
-  if (!r.ok) return { error: `запуск не удался: ${errText(r)}` };
-  const id = r.data.job_id;
-  let job = null, misses = 0;
-  while (true) {
-    const g = await api("GET", statusPath(id));
-    if (g.ok) { job = g.data; misses = 0; } else if (++misses >= 5) return { error: `сервер перестал отвечать о ходе задания (${errText(g)})`, job };
-    onTick(job, Date.now() - started);
-    if (job && job.status !== "running") return { job };
-    await sleep(1000);
-  }
+// Проверки в браузере дублируют серверные, чтобы ошибка была видна до запуска; окончательно решает сервер
+function localErrors(f) {
+  const e = [];
+  const total = f.purchases + f.topups;
+  const nums = [f.purchases, f.topups, f.concurrency, ...Object.values(f.faults.purchase), ...Object.values(f.faults.topup)];
+  if (nums.some((n) => !Number.isInteger(n))) e.push("Все поля должны быть целыми неотрицательными числами.");
+  if (total < 1) e.push("Нужна хотя бы одна операция.");
+  if (total > 5000) e.push(`Всего операций ${total}, максимум 5 000.`);
+  if (f.concurrency < 1 || f.concurrency > 500) e.push("«Одновременно» от 1 до 500.");
+  if (f.concurrency > total) e.push(`«Одновременно» (${f.concurrency}) не может быть больше общего количества (${total}).`);
+  const ps = f.faults.purchase.transient_before_debit + f.faults.purchase.lost_response_after_debit;
+  const ts = f.faults.topup.webhook_lost + f.faults.topup.webhook_delay + f.faults.topup.webhook_duplicate;
+  if (f.purchases > 0 && ps > 100) e.push(`Сумма процентов сбоев покупок ${ps}% больше 100%.`);
+  if (f.topups > 0 && ts > 100) e.push(`Сумма процентов сбоев пополнений ${ts}% больше 100%.`);
+  if (f.topups > 0 && f.faults.topup.webhook_delay > 0 && !(f.faults.topup.delay_seconds >= 1 && f.faults.topup.delay_seconds <= 60)) e.push("Задержка вебхука от 1 до 60 секунд.");
+  return e;
 }
 
-// --- Проверка сбоев ---
-$("#fc-run").addEventListener("click", async (ev) => {
-  const btn = ev.currentTarget;
-  if (btn.disabled) return;
-  const fault = document.querySelector("input[name=fc-fault]:checked").value;
-  const ratio = Number(document.querySelector("input[name=fc-ratio]:checked").value);
-  btn.disabled = true;
-  const prog = $("#fc-progress"), sum = $("#fc-summary"), res = $("#fc-result");
-  sum.hidden = true; res.hidden = true; prog.hidden = false;
-  const { job, error } = await runJob("/api/demo/fault-check", { fault, ratio, count: 20 }, (id) => `/api/demo/fault-check/${enc(id)}`,
-    (j, ms) => prog.replaceChildren(spinnerEl(), `Проверка идёт · ${clock(ms)}` + (j?.phase ? ` · ${j.phase}` : ""))
-  );
-  prog.hidden = true;
-  btn.disabled = false;
-  if (error || job?.status === "failed") {
-    res.hidden = false; res.className = "result-line err";
-    res.textContent = `Не получилось: ${error || job.error || "неизвестная ошибка"}. Можно запустить ещё раз.`;
-    btn.textContent = "Повторить проверку";
+function syncFormVisibility() {
+  const m = mode();
+  $("#ot-total-wrap").hidden = m === "mixed";
+  $("#ot-purchases-wrap").hidden = $("#ot-topups-wrap").hidden = m !== "mixed";
+  $("#ot-f-purchase").hidden = m === "topups";
+  $("#ot-f-topup").hidden = m === "purchases";
+  const f = readForm();
+  $("#ot-total-note").textContent = m === "mixed" && Number.isInteger(f.purchases + f.topups) ? `Всего операций: ${f.purchases + f.topups}` : "";
+}
+
+let plan = null, planTimer = null, planSeq = 0;
+function schedulePlan() {
+  syncFormVisibility();
+  clearTimeout(planTimer);
+  planTimer = setTimeout(loadPlan, 250);
+}
+
+async function loadPlan() {
+  const f = readForm();
+  const box = $("#ot-plan");
+  const errs = localErrors(f);
+  const my = ++planSeq;
+  plan = null;
+  if (errs.length) {
+    box.replaceChildren(...errs.map((x) => el("p", { class: "err" }, x)));
+    updateRunButton();
     return;
   }
-  btn.textContent = "Запустить проверку";
-  const cell = (dt, dd) => el("div", {}, el("dt", {}, dt), el("dd", {}, dd));
-  sum.hidden = false;
-  sum.replaceChildren(
-    cell("Подтвердил оператор", job.confirmed),
-    cell(fault === "drop" ? "Вебхук потерян" : "Вебхук задержан", job.faulted),
-    cell("Дошло по вебхуку", job.via_webhook),
-    cell("Восстановила сверка", job.recovered_by_reconciliation),
-    cell("Дублей", job.duplicates));
-  const lateOk = (job.balance_changed_by_late ?? 0) === 0;
-  const pass = job.balance_ok && job.duplicates === 0 && lateOk && job.via_webhook + job.recovered_by_reconciliation === job.confirmed;
-  res.hidden = false; res.className = "result-line " + (pass ? "ok" : "err");
-  res.textContent = (pass ? "Пройдено. " : "Не пройдено. ") +
-    `${job.confirmed} подтверждено, ${job.via_webhook} по вебхуку, ${job.recovered_by_reconciliation} восстановлено автоматически, ${job.duplicates} дублей.` +
-    (job.late_webhooks_after_reconciliation ? ` Поздних вебхуков после сверки: ${job.late_webhooks_after_reconciliation}, баланс ${lateOk ? "не изменился" : `изменился на ${money(job.balance_changed_by_late)}`}.` : "");
-});
-
-// --- Замер нагрузки ---
-$("#lt-run").addEventListener("click", async (ev) => {
-  const btn = ev.currentTarget;
-  if (btn.disabled) return;
-  const preset = document.querySelector("input[name=lt-preset]:checked").value;
-  btn.disabled = true;
-  for (const r of document.querySelectorAll("input[name=lt-preset]")) r.disabled = true;
-  const prog = $("#lt-progress"), err = $("#lt-error");
-  err.hidden = true; prog.hidden = false;
-  // Время завершения каждого этапа, как его увидел браузер: по нему считаем оценку остатка
-  const doneAt = [];
-  const { job, error } = await runJob("/api/demo/loadtest/jobs", { preset }, (id) => `/api/demo/loadtest/jobs/${enc(id)}`, (j, ms) => {
-    if (!j || !Array.isArray(j.levels)) { prog.replaceChildren(spinnerEl(), `Замер идёт · ${clock(ms)}`); return; }
-    const done = j.levels_done ?? (j.results || []).length;
-    while (doneAt.length < done) doneAt.push(ms);
-    const total = j.levels.length;
-    const cur = j.current_level ?? j.levels[Math.min(done, total - 1)];
-    let eta = "";
-    if (done >= 1 && done < total) {
-      // Этап занимает время примерно пропорционально числу запросов в нём
-      const reqDone = j.levels.slice(0, done).reduce((a, b) => a + b, 0);
-      const reqLeft = j.levels.slice(done).reduce((a, b) => a + b, 0);
-      const perReq = doneAt[done - 1] / reqDone;
-      eta = ` · осталось примерно ${clock(Math.max(0, perReq * reqLeft - (ms - doneAt[done - 1])))}`;
-    }
-    prog.replaceChildren(spinnerEl(), `Замер идёт · ${clock(ms)} · этап ${Math.min(done + 1, total)} из ${total} · ${reqWord(cur)}${eta}`);
-    if (j.results?.length) renderLoad(j.results);
+  const r = await api("POST", "/api/optest/plan", f);
+  if (my !== planSeq) return;           // пришёл ответ на устаревшую форму
+  if (!r.ok) {
+    const reasons = r.data?.reasons || (Array.isArray(r.data?.detail) ? r.data.detail.map((d) => d.msg || JSON.stringify(d)) : [errText(r)]);
+    box.replaceChildren(...reasons.map((x) => el("p", { class: "err" }, `Сервер не принял настройки: ${x}`)));
+    updateRunButton();
+    return;
+  }
+  plan = r.data.plan || r.data;
+  const totals = { purchase: plan.purchases, topup: plan.topups };
+  const blocks = ["purchase", "topup"].filter((k) => totals[k] > 0).map((k) => {
+    const rows = Object.entries(plan.faults[k]).filter(([key]) => key !== "delay_seconds").sort(([a], [b]) => (a === "none") - (b === "none"));
+    return el("div", {},
+      el("table", {},
+        el("thead", {}, el("tr", {}, el("th", {}, k === "purchase" ? `Покупки: ${totals[k]} по ${money(plan.purchase_amount_cents)}` : `Пополнения: ${totals[k]} по ${money(plan.topup_amount_cents)}`), el("th", { class: "num" }, "операций"))),
+        el("tbody", {}, rows.map(([key, n]) => el("tr", {}, el("td", {}, FAULT_RU[key] || key), el("td", { class: "num" }, n))))));
   });
-  prog.hidden = true;
-  btn.disabled = false;
-  for (const r of document.querySelectorAll("input[name=lt-preset]")) r.disabled = false;
-  if (error || job?.status === "failed") {
-    err.hidden = false;
-    err.textContent = `Замер не завершился: ${error || job.error || "неизвестная ошибка"}. Готовые этапы оставлены на графике. Можно запустить ещё раз.`;
-    btn.textContent = "Повторить замер";
-    return;
-  }
-  btn.textContent = "Запустить замер";
-  renderLoad(job.results || []);
-});
-
-function renderLoad(rows) {
-  $("#lt-out").hidden = false;
-  $("#lt-table-wrap").hidden = false;
-  renderChart(rows);
-  const sumOf = (k) => rows.reduce((a, r) => a + (r[k] ?? 0), 0);
-  const requests = rows.reduce((a, r) => a + (r.requests ?? r.concurrency), 0);
-  const unexpected = sumOf("unexpected_errors");
-  const rejected = sumOf("rejected_insufficient_funds");
-  const balanceOk = rows.every((r) => r.balance_ok !== false);
-  const stat = (dt, dd, small) => [el("dt", {}, dt), el("dd", {}, dd, small ? el("small", {}, small) : "")];
-  $("#lt-stats").replaceChildren(
-    ...stat("Запросов всего", requests, `на ${rows.length} уровнях`),
-    ...stat("Неожиданные ошибки", unexpected, unexpected ? "см. таблицу значений" : "ни одной"),
-    ...stat("Отказы по нехватке средств", rejected, "ожидаемые: денег на половину"),
-    ...stat("Баланс сошёлся", balanceOk ? "да" : "нет", balanceOk ? "на всех уровнях" : "есть расхождение"));
-  $("#load-body").replaceChildren(...rows.map((x) => el("tr", {},
-    el("td", { class: "num" }, x.concurrency),
-    el("td", { class: "num" }, Math.round(x.p50_ms)),
-    el("td", { class: "num" }, Math.round(x.p95_ms)),
-    el("td", { class: "num" }, Math.round(x.max_ms)),
-    el("td", { class: "num" }, x.ok),
-    el("td", { class: "num" }, x.rejected_insufficient_funds ?? x.rejected),
-    el("td", { class: "num" }, x.unexpected_errors ?? x.errors),
-    el("td", {}, x.balance_ok ? "да" : el("span", { class: "stage-failed" }, "нет")))));
+  const notes = [];
+  if (plan.purchases) notes.push(`Стартовый баланс тестового покупателя ${money(plan.initial_balance_cents)}, ожидаемых штатных отказов по нехватке средств: ${plan.expected_rejections ?? 0}.`);
+  if (plan.topups) notes.push(`Потерянный вебхук восстанавливает только плановая сверка (каждые ${plan.reconcile_interval_seconds} с); срок ожидания восстановления ${plan.recovery_timeout_seconds} с.`);
+  box.replaceChildren(...blocks, ...notes.map((x) => el("p", { class: "muted small", style: "grid-column:1/-1;margin:0" }, x)),
+    ...(plan.warnings || []).map((w) => el("p", { class: "err" }, w)));
+  updateRunButton();
 }
 
-// --- Диагностика ---
-let demoSelected = null; // topup id
+function updateRunButton() {
+  $("#ot-run").disabled = !plan || running;
+}
 
-async function renderDiagnostics() {
-  const tb = $("#d-payments");
-  tb.replaceChildren(...(state.topups.length ? state.topups.map((t) => {
-    const op = state.opPayments.get(t.operator_payment_id);
-    const sel = t.id === demoSelected;
-    const radio = el("input", { type: "radio", name: "d-pay", checked: sel, "aria-label": "Выбрать " + t.id });
-    const tr = el("tr", { class: sel ? "sel" : "" },
-      el("td", {}, radio),
-      el("td", {}, el("code", {}, t.id)),
-      el("td", {}, el("code", {}, t.operator_payment_id || "—")),
-      el("td", { class: "num" }, money(t.amount_cents)),
-      el("td", {}, el("span", { class: "tag" }, op ? (TOPUP_STATUS[op.status] || op.status) : "—")),
-      el("td", {}, el("span", { class: "stage-" + topupStage(t) }, STAGE_RU[topupStage(t)])),
-      el("td", {}, t.credited ? el("span", { class: "tag" + (t.credited_via === "reconciliation" ? " recovered" : "") }, VIA[t.credited_via]) : el("span", { class: "tag" }, "нет")));
-    tr.addEventListener("click", () => { demoSelected = t.id; renderDiagnostics(); });
-    return tr;
-  }) : [emptyRow(7, "Заявок нет")]));
+$("#ot-form").addEventListener("input", schedulePlan);
+$("#ot-form").addEventListener("change", schedulePlan);
 
-  const t = state.topups.find((x) => x.id === demoSelected);
-  const op = t && state.opPayments.get(t.operator_payment_id);
-  $("#d-selected").textContent = t ? `Выбрана ${t.id} (${money(t.amount_cents)}), у оператора: ${op ? (TOPUP_STATUS[op.status] || op.status) : "—"}` : "Заявка не выбрана";
-  $("#d-complete").disabled = !t || !op || op.status !== "pending";
-  $("#d-redeliver").disabled = !t || !op || op.status === "pending";
+// --- Прогон ---
+let running = false, runId = null, cursor = 0, runPlan = null;
+const faultSeen = {};           // тип сбоя -> множество op_id, которые реально прошли через «Сбой»
+const ops = new Map();          // op_id -> последнее событие
+const COLS = [
+  ["sent", "Отправлены"], ["processing", "В обработке"], ["fault", "Сбой"], ["recovering", "Восстановление"],
+  ["done", "Выполнены"], ["not_recovered", "Не восстановлены"], ["rejected", "Штатные отказы"],
+];
+const CARDS_PER_COL = 8;
+let colOrder = {};              // state -> массив op_id, новые в конце
 
+function resetBoard() {
+  for (const k of Object.keys(faultSeen)) delete faultSeen[k];
+  ops.clear(); colOrder = Object.fromEntries(COLS.map(([k]) => [k, []]));
+  $("#ot-board").replaceChildren(...COLS.map(([k, title]) =>
+    el("div", { class: "col c-" + k, "data-col": k }, el("h3", {}, title, el("b", { "data-count": k }, "0")), el("div", { class: "cards" }))));
+  $("#ot-summary").hidden = true;
+  $("#ot-list").replaceChildren(); $("#ot-list-count").textContent = "";
+}
+
+function resultText(e) {
+  if (e.result) return e.result;
+  if (e.credited_via) return e.credited_via === "reconciliation" ? "зачислено плановой сверкой" : "зачислено вебхуком";
+  return "";
+}
+
+function card(e, fresh) {
+  return el("div", { class: "card" + (fresh ? " fresh" : "") },
+    el("span", { class: "id" }, e.op_id),
+    el("span", { class: "kind" }, `${KIND_RU[e.kind] || e.kind} ${money(e.amount_cents)}`),
+    e.fault && e.fault !== "none" ? el("span", { class: "fault" }, FAULT_RU[e.fault] || e.fault) : null,
+    resultText(e) ? el("span", { class: "res" }, resultText(e)) : null);
+}
+
+function applyEvents(events, counters) {
+  const touched = new Set();
+  for (const e of events) {
+    if (e.state === "fault" && e.fault && e.fault !== "none") (faultSeen[e.fault] ||= new Set()).add(e.op_id);
+    const prev = ops.get(e.op_id);
+    if (prev && prev.state !== e.state) {
+      const arr = colOrder[prev.state]; const i = arr ? arr.indexOf(e.op_id) : -1;
+      if (i >= 0) arr.splice(i, 1);
+      touched.add(prev.state);
+    }
+    ops.set(e.op_id, { ...prev, ...e });
+    const arr = colOrder[e.state] || (colOrder[e.state] = []);
+    const j = arr.indexOf(e.op_id); if (j >= 0) arr.splice(j, 1);
+    arr.push(e.op_id);
+    if (arr.length > 400) arr.splice(0, arr.length - 400);
+    touched.add(e.state);
+  }
+  for (const k of touched) {
+    const col = document.querySelector(`[data-col="${k}"] .cards`);
+    if (!col) continue;
+    const last = (colOrder[k] || []).slice(-CARDS_PER_COL).reverse();
+    const freshIds = new Set(events.map((e) => e.op_id));
+    col.replaceChildren(...last.map((id) => card(ops.get(id), freshIds.has(id))));
+  }
+  // Счётчики берём с сервера: он знает про все операции, а не только про пришедшие события
+  for (const [k] of COLS) {
+    const n = counters?.[k] ?? (colOrder[k] || []).length;
+    document.querySelector(`[data-count="${k}"]`).textContent = n;
+  }
+}
+
+$("#ot-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  if (running || !plan) return;
+  const f = readForm();
+  running = true; updateRunButton();
+  $("#ot-status").textContent = "Запускаем…";
+  const r = await api("POST", "/api/optest/runs", f);
+  if (!r.ok && !(r.status === 409 && r.data?.run_id)) {
+    running = false; updateRunButton();
+    $("#ot-status").textContent = `Прогон не запущен: ${(r.data?.reasons || []).join("; ") || errText(r)}.`;
+    return;
+  }
+  // Уже идёт другой прогон: показываем его, а не запускаем второй
+  if (!r.ok) $("#ot-status").textContent = "Уже идёт другой прогон, показываем его.";
+  runId = r.data.run_id; cursor = 0;
+  runPlan = r.ok ? r.data.plan : null;
+  $("#ot-board-wrap").hidden = false;
+  resetBoard();
+  $("#ot-stop").disabled = false;
+  const started = Date.now();
+  let st = null, misses = 0;
+  while (true) {
+    const g = await api("GET", `/api/optest/runs/${enc(runId)}/events?after=${cursor}&limit=1000`);
+    if (g.ok) {
+      misses = 0;
+      st = g.data;
+      if (st.events?.length) applyEvents(st.events, st.counters); else applyEvents([], st.counters);
+      cursor = st.next_after ?? (st.events?.length ? st.events[st.events.length - 1].seq : cursor);
+      const c = st.counters || {};
+      const label = { running: "идёт", stopping: "отправка остановлена, досчитываем отправленные", done: "завершён", stopped: "остановлен", failed: "ошибка" }[st.status] || st.status;
+      $("#ot-status").textContent = `Прогон ${label} · ${clock(Date.now() - started)} · отправлено ${c.sent_total ?? 0} из ${c.planned ?? "—"}` +
+        (c.not_sent ? `, не отправлено ${c.not_sent}` : "") + (st.phase ? ` · ${st.phase}` : "");
+      // Ждём, пока сервер закончит и события догоним до конца
+      if (!["running", "stopping"].includes(st.status) && !st.has_more) break;
+    } else if (++misses >= 10) {
+      $("#ot-status").textContent = `Сервер перестал отвечать о ходе прогона (${errText(g)}). Результат можно посмотреть позже по списку.`;
+      break;
+    }
+    if (!st?.has_more) await sleep(500);
+  }
+  running = false; updateRunButton();
+  $("#ot-stop").disabled = true;
+  if (st) renderSummary(st);
+  refresh();
+});
+
+$("#ot-stop").addEventListener("click", async (ev) => {
+  if (!runId) return;
+  ev.currentTarget.disabled = true;
+  const r = await api("POST", `/api/optest/runs/${enc(runId)}/stop`);
+  if (!r.ok) { ev.currentTarget.disabled = false; $("#ot-status").textContent = `Остановить не удалось: ${errText(r)}.`; }
+});
+
+function renderSummary(st) {
+  const s = st.summary || {};
+  const box = $("#ot-summary");
+  box.hidden = false;
+  const cell = (dt, dd) => el("div", {}, el("dt", {}, dt), el("dd", {}, dd ?? "—"));
+  // Назначено: план сервера. Фактически: операции, которые сервер реально провёл через состояние «Сбой»
+  const fa = {}, fx = {};
+  const p = runPlan || st.plan;
+  const stopped = st.status === "stopped";
+  for (const k of ["purchase", "topup"]) for (const [f, n] of Object.entries(p?.faults?.[k] || {})) if (f !== "none" && f !== "delay_seconds" && n > 0) fa[f] = 0;
+  // После остановки сравниваем только отправленные операции: у неотправленных сбой не мог случиться
+  if (stopped) { for (const o of ops.values()) if (o.fault in fa) fa[o.fault]++; }
+  else for (const k of ["purchase", "topup"]) for (const [f, n] of Object.entries(p?.faults?.[k] || {})) if (f in fa) fa[f] = n;
+  for (const f of Object.keys(fa)) fx[f] = faultSeen[f]?.size ?? 0;
+  const faultRows = Object.keys(fa);
+  const faultsMatch = faultRows.every((k) => fa[k] === fx[k]);
+  const ok = s.balance_ok && s.ledger_ok && !s.double_charges && !s.double_credits && !s.not_recovered;
+  box.replaceChildren(
+    el("h2", {}, st.status === "stopped" ? "Итог (отправка была остановлена)" : "Итог"),
+    el("dl", { class: "grid" },
+      cell("Прошли сразу", s.done_immediately),
+      cell("Восстановились", s.recovered),
+      cell("Не восстановлены", s.not_recovered),
+      cell("Штатные отказы", s.rejected_expected),
+      cell("Двойных списаний / зачислений", `${s.double_charges ?? "—"} / ${s.double_credits ?? "—"}`),
+      cell("Зачислено: вебхук / сверка", `${s.credited_by_webhook ?? "—"} / ${s.credited_by_reconciliation ?? "—"}`)),
+    faultRows.length ? el("table", {},
+      el("thead", {}, el("tr", {}, el("th", {}, "Сбой"), el("th", { class: "num" }, stopped ? "Назначено среди отправленных" : "Назначено"), el("th", { class: "num" }, "Фактически"))),
+      el("tbody", {}, faultRows.map((k) => el("tr", {}, el("td", {}, FAULT_RU[k] || k), el("td", { class: "num" }, fa[k] ?? "—"), el("td", { class: "num" }, fx[k] ?? "—"))))) : null,
+    el("p", {}, el("strong", {}, ok ? "Баланс и журнал сошлись. " : "Есть расхождение. "),
+      `Баланс ${money(s.balance_cents ?? 0)} при ожидаемом ${money(s.expected_balance_cents ?? 0)}: ${s.balance_ok ? "сошёлся" : "не сошёлся"}, журнал: ${s.ledger_ok ? "сошёлся" : "не сошёлся"}` +
+      (s.recovered_late ? `, восстановлено после срока ожидания: ${s.recovered_late}` : "") +
+      (faultRows.length ? `, назначенные и фактические сбои ${faultsMatch ? "совпали" : "не совпали"}` : "") +
+      (s.p50_ms != null ? `. Время ответа: p50 ${Math.round(s.p50_ms)} мс, p95 ${Math.round(s.p95_ms)} мс.` : ".")));
+}
+
+// --- Полный список по фильтру ---
+let listOffset = 0;
+async function loadList(append) {
+  if (!runId) return;
+  if (!append) listOffset = 0;
+  const q = new URLSearchParams({ limit: "100", offset: String(listOffset) });
+  if ($("#ot-filter-state").value) q.set("state", $("#ot-filter-state").value);
+  if ($("#ot-filter-kind").value) q.set("kind", $("#ot-filter-kind").value);
+  const r = await api("GET", `/api/optest/runs/${enc(runId)}/ops?${q}`);
+  if (!r.ok) { $("#ot-list-count").textContent = `Не загрузилось: ${errText(r)}.`; return; }
+  const items = r.data.items || r.data;
+  const total = r.data.total ?? items.length;
+  const STATE_RU = Object.fromEntries(COLS);
+  const rows = items.map((o) => el("tr", {},
+    el("td", {}, el("code", {}, o.op_id)),
+    el("td", {}, KIND_RU[o.kind] || o.kind),
+    el("td", { class: "num" }, money(o.amount_cents)),
+    el("td", {}, FAULT_RU[o.fault] || o.fault || "—"),
+    el("td", {}, STATE_RU[o.state] || o.state),
+    el("td", {}, resultText(o) || "—")));
+  if (append) $("#ot-list").append(...rows); else $("#ot-list").replaceChildren(...rows);
+  listOffset += items.length;
+  $("#ot-list-count").textContent = `Показано ${listOffset} из ${total}`;
+  $("#ot-list-more").hidden = listOffset >= total;
+}
+$("#ot-list-load").addEventListener("click", () => loadList(false));
+$("#ot-list-more").addEventListener("click", () => loadList(true));
+
+// --- Технические детали (только чтение) ---
+async function renderTech() {
   const [runs, hooks] = await Promise.all([api("GET", "/api/reconciliations?limit=10"), api("GET", "/api/webhooks/events?limit=30")]);
   const rr = runs.ok ? runs.data : [];
   $("#d-runs").replaceChildren(...(rr.length ? rr.map((x) => el("tr", {},
     el("td", {}, time(x.started_at)),
     el("td", {}, x.trigger === "scheduled" ? "по расписанию" : x.trigger === "manual" ? "вручную" : x.trigger),
     el("td", { class: "num" }, x.checked ?? "—"),
-    el("td", {}, (x.recovered || []).length ? (x.recovered || []).map((id) => el("code", {}, id + " ")) : "—"),
+    el("td", { class: "num" }, (x.recovered || []).length),
     el("td", {}, (x.anomalies || []).length ? JSON.stringify(x.anomalies) : "—"))) : [emptyRow(5, "Сверок ещё не было")]));
   const RESULT_RU = { credited: "зачислено", already_credited: "уже зачислено, баланс не изменился", failed: "отказ учтён", invalid_signature: "подпись неверна, отклонено" };
   const hh = hooks.ok ? hooks.data : [];
@@ -775,134 +865,18 @@ async function renderDiagnostics() {
     el("td", {}, RESULT_RU[w.result] ? `${RESULT_RU[w.result]} (${w.result})` : w.result))) : [emptyRow(5, "Вебхуков ещё не было")]));
 }
 
-$("#d-complete").addEventListener("click", async (ev) => {
-  const t = state.topups.find((x) => x.id === demoSelected);
-  if (!t) return;
-  ev.currentTarget.disabled = true;
-  const webhook = $("#d-webhook").value, outcome = $("#d-outcome").value;
-  const r = await api("POST", `/mock/operator/payments/${enc(t.operator_payment_id)}/complete`, { outcome, webhook });
-  const hint = { deliver: "", drop: " Вебхук потерян: зачислит только сверка.", delay: " Вебхук придёт примерно через 30 секунд.", duplicate: " Вебхук отправлен дважды, зачисление должно быть одно." };
-  setStatus($("#d-pay-result"), r.ok ? "" : "err", r.ok ? `Оператор: ${outcome === "succeeded" ? "успех" : "отказ"}.${hint[webhook]}` : `Ошибка: ${errText(r)}.`);
-  await refresh();
-});
-
-$("#d-redeliver").addEventListener("click", async (ev) => {
-  const t = state.topups.find((x) => x.id === demoSelected);
-  if (!t) return;
-  ev.currentTarget.disabled = true;
-  const before = state.balance;
-  const r = await api("POST", `/mock/operator/webhooks/${enc(t.operator_payment_id)}/redeliver`);
-  await sleep(800);
-  await refresh();
-  setStatus($("#d-pay-result"), r.ok ? "" : "err", r.ok
-    ? `Поздний вебхук получен. Баланс ${before === state.balance ? "не изменился" : "изменился"}: ${money(before)} → ${money(state.balance)}.`
-    : `Ошибка: ${errText(r)}.`);
-});
-
-$("#d-reconcile").addEventListener("click", async (ev) => {
-  const btn = ev.currentTarget; btn.disabled = true;
-  const before = state.balance;
-  const r = await api("POST", "/api/reconcile");
-  btn.disabled = false;
-  await refresh();
-  if (!r.ok) { setStatus($("#d-recon-result"), "err", `Сверка не выполнена: ${errText(r)}.`); return; }
-  const rec = r.data.recovered || [];
-  setStatus($("#d-recon-result"), "",
-    `Проверено у оператора: ${r.data.checked}. Восстановлено пополнений: ${rec.length}. Баланс покупателя ${money(before)} → ${money(state.balance)}.`,
-    rec.length ? el("ul", {}, rec.map((id) => el("li", {}, el("code", {}, id)))) : null);
-});
-
 $("#d-reset").addEventListener("click", async (ev) => {
   if (!confirm("Стереть все данные и вернуть демо-состояние?")) return;
   const btn = ev.currentTarget; btn.disabled = true;
   await api("POST", "/api/demo/reset");
   btn.disabled = false;
-  demoSelected = null; state.lastConfirmedId = null; sessionStorage.removeItem("lastConfirmed");
+  state.lastConfirmedId = null; sessionStorage.removeItem("lastConfirmed");
   sessionStorage.removeItem("selectedOrder"); state.selectedOrderId = null;
   await refresh();
 });
 
-// ---------- График ----------
-
-const SVG = "http://www.w3.org/2000/svg";
-function s(tag, attrs = {}, text) {
-  const n = document.createElementNS(SVG, tag);
-  for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
-  if (text !== undefined) n.textContent = text;
-  return n;
-}
-
-function niceMax(v) {
-  if (v <= 0) return 1;
-  const p = 10 ** Math.floor(Math.log10(v));
-  return [1, 2, 2.5, 5, 10].map((m) => m * p).find((m) => m >= v);
-}
-
-// Линейный график: x = параллельность (равные шаги по уровням), y = мс; p50 и p95
-function renderChart(rows) {
-  const box = $("#chart");
-  box.replaceChildren();
-  if (!rows.length) return;
-  const W = 880, H = 310, m = { l: 48, r: 64, t: 24, b: 36 };
-  const iw = W - m.l - m.r, ih = H - m.t - m.b;
-  const ymax = niceMax(Math.max(...rows.map((x) => x.p95_ms)) * 1.1);
-  const x = (i) => m.l + (rows.length === 1 ? iw / 2 : (i * iw) / (rows.length - 1));
-  const y = (v) => m.t + ih - (v / ymax) * ih;
-
-  const legend = el("div", { class: "legend" },
-    el("span", {}, el("i", { style: "background:var(--series-1)" }), "p50, медиана"),
-    el("span", {}, el("i", { style: "background:var(--series-2)" }), "p95"));
-  const svg = s("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "Время ответа оплаты в зависимости от числа параллельных запросов" });
-
-  const grid = s("g", { class: "grid" }), axis = s("g", { class: "axis" });
-  for (let k = 0; k <= 4; k++) {
-    const v = (ymax * k) / 4;
-    grid.append(s("line", { x1: m.l, x2: W - m.r, y1: y(v), y2: y(v) }));
-    axis.append(s("text", { x: m.l - 8, y: y(v) + 4, "text-anchor": "end" }, Math.round(v)));
-  }
-  axis.append(s("line", { class: "base", x1: m.l, x2: W - m.r, y1: y(0), y2: y(0) }));
-  rows.forEach((r, i) => axis.append(s("text", { x: x(i), y: H - m.b + 18, "text-anchor": "middle" }, r.concurrency)));
-  axis.append(s("text", { x: m.l + iw / 2, y: H - 2, "text-anchor": "middle" }, "параллельных запросов"));
-  axis.append(s("text", { x: m.l - 8, y: m.t - 2, "text-anchor": "start", dy: "-10", dx: "-40" }, "время ответа, мс"));
-  svg.append(grid, axis);
-
-  const line = (key, cls) => s("path", { class: "series " + cls, d: rows.map((r, i) => `${i ? "L" : "M"}${x(i)},${y(r[key])}`).join(" ") });
-  svg.append(line("p50_ms", "s1"), line("p95_ms", "s2"));
-  rows.forEach((r, i) => {
-    svg.append(s("circle", { class: "dot1", cx: x(i), cy: y(r.p50_ms), r: 4 }));
-    svg.append(s("circle", { class: "dot2", cx: x(i), cy: y(r.p95_ms), r: 4 }));
-  });
-  const last = rows.length - 1;
-  let ly1 = y(rows[last].p50_ms) + 4, ly2 = y(rows[last].p95_ms) + 4;
-  if (Math.abs(ly1 - ly2) < 14) { if (ly1 > ly2) ly1 = ly2 + 14; else ly2 = ly1 + 14; }
-  svg.append(s("text", { class: "end-label", x: x(last) + 10, y: ly1 }, "p50"));
-  svg.append(s("text", { class: "end-label", x: x(last) + 10, y: ly2 }, "p95"));
-
-  // Наведение: вертикальная линия и подсказка по ближайшему уровню
-  const cross = s("line", { class: "cross", y1: m.t, y2: m.t + ih, visibility: "hidden" });
-  const hit = s("rect", { x: m.l - 20, y: m.t, width: iw + 40, height: ih, fill: "transparent" });
-  svg.append(cross, hit);
-  const tip = el("div", { class: "tip", hidden: true });
-  hit.addEventListener("mousemove", (ev) => {
-    const pt = svg.getBoundingClientRect();
-    const sx = ((ev.clientX - pt.left) / pt.width) * W;
-    let best = 0;
-    rows.forEach((_, i) => { if (Math.abs(x(i) - sx) < Math.abs(x(best) - sx)) best = i; });
-    const r = rows[best];
-    cross.setAttribute("x1", x(best)); cross.setAttribute("x2", x(best)); cross.setAttribute("visibility", "visible");
-    tip.replaceChildren(el("strong", {}, `${r.concurrency} параллельно`), el("br"),
-      `p50 ${Math.round(r.p50_ms)} мс · p95 ${Math.round(r.p95_ms)} мс · max ${Math.round(r.max_ms)} мс`, el("br"),
-      `принято ${r.ok}, отказ по нехватке средств ${r.rejected_insufficient_funds ?? r.rejected}, неожиданных ошибок ${r.unexpected_errors ?? r.errors}`);
-    tip.hidden = false;
-    const px = (x(best) / W) * pt.width;
-    // Подсказка не выходит за правый край графика
-    tip.style.left = Math.max(0, Math.min(px + 12, pt.width - tip.offsetWidth - 4)) + "px";
-    if (px + 12 + tip.offsetWidth > pt.width) tip.style.left = Math.max(0, px - tip.offsetWidth - 12) + "px";
-    tip.style.top = "36px";
-  });
-  hit.addEventListener("mouseleave", () => { tip.hidden = true; cross.setAttribute("visibility", "hidden"); });
-  box.append(legend, svg, tip);
-}
+syncFormVisibility();
+schedulePlan();
 
 // ---------- Навигация ----------
 
@@ -915,7 +889,7 @@ function showView() {
   const v = currentView();
   for (const name of ["checkout", "history", "demo"]) $("#view-" + name).hidden = name !== v;
   for (const a of document.querySelectorAll("nav a[data-view]")) a.classList.toggle("active", a.dataset.view === v);
-  document.title = { checkout: "Оформление заказа", history: "История", demo: "Демо для проверяющего" }[v];
+  document.title = { checkout: "Оформление заказа", history: "История", demo: "Тест операций" }[v];
   refresh();
 }
 
