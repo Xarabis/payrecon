@@ -63,7 +63,7 @@ STATES = ("sent", "processing", "done", "fault", "recovering", "not_recovered", 
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
 def split_counts(n: int, pcts: list[tuple[str, int]]) -> dict[str, int]:
@@ -77,6 +77,33 @@ def split_counts(n: int, pcts: list[tuple[str, int]]) -> dict[str, int]:
         prev = c
     out["none"] = n - prev
     return out
+
+
+PIN_STEP = {"webhook_lost": "topup", "webhook_delay": "topup", "webhook_duplicate": "topup",
+            "transient_before_debit": "pay_first", "lost_response_after_debit": "pay_first"}
+
+
+def _pins(raw: dict, mode: str, chains: int | None) -> tuple[dict[str, list[int]], list[str]]:
+    """fault_pins = {fault: [customer numbers, 1-based]}: those customers get the fault for
+    sure, on the top-up step for top-up faults and on the first payment for purchase faults."""
+    if not raw:
+        return {}, []
+    if mode != "mixed":
+        return {}, ["fault_pins: только для смешанного режима (номера покупателей)"]
+    errors, taken, out = [], {}, {}
+    for f, nums in raw.items():
+        if f not in PIN_STEP:
+            errors.append(f"fault_pins: неизвестный сбой {f}")
+            continue
+        for k in nums:
+            if not 1 <= k <= chains:
+                errors.append(f"fault_pins.{f}: покупателя {k} нет, допустимо от 1 до {chains}")
+            elif (k, PIN_STEP[f]) in taken and taken[(k, PIN_STEP[f])] != f:
+                errors.append(f"fault_pins: у покупателя {k} на шаге {PIN_STEP[f]} уже {taken[(k, PIN_STEP[f])]}")
+            else:
+                taken[(k, PIN_STEP[f])] = f
+        out[f] = sorted(set(nums))
+    return out, errors
 
 
 def build_plan(req: dict, reconcile_interval: int) -> tuple[dict | None, list[str]]:
@@ -136,11 +163,25 @@ def build_plan(req: dict, reconcile_interval: int) -> tuple[dict | None, list[st
         return None, reasons
 
     purchase_counts = split_counts(purchases, [(f, pf.get(f, 0)) for f in PURCHASE_FAULTS])
+    topup_counts = split_counts(topups, [(f, tf.get(f, 0)) for f in TOPUP_FAULTS])
+    pins, pin_errors = _pins(req.get("fault_pins") or {}, mode, chains)
+    if pin_errors:
+        return None, pin_errors
+    for f, nums in pins.items():
+        # Pinned customers count toward the percentage; if it gave fewer, the count grows.
+        counts = topup_counts if f in TOPUP_FAULTS else purchase_counts
+        if counts[f] < len(nums):
+            warnings.append(f"{f}: закреплено {len(nums)}, по проценту выходило {counts[f]}, назначено {len(nums)}")
+            counts[f] = len(nums)
+    for counts, names, n_ops, group in ((purchase_counts, PURCHASE_FAULTS, purchases, "покупок"),
+                                        (topup_counts, TOPUP_FAULTS, topups, "пополнений")):
+        counts["none"] = n_ops - sum(counts[f] for f in names)
+        if counts["none"] < 0:
+            return None, [f"сбоев {group} с закреплёнными больше, чем операций: {n_ops - counts['none']} из {n_ops}"]
     if mode == "mixed" and purchase_counts["lost_response_after_debit"] > 2 * chains:
         # A lost response only exists where money was debited: steps 1 and 4 of each chain.
         return None, [f"lost_response_after_debit: {purchase_counts['lost_response_after_debit']} операций, "
                       f"а списаний в цепочках только {2 * chains} (не больше 66%)"]
-    topup_counts = split_counts(topups, [(f, tf.get(f, 0)) for f in TOPUP_FAULTS])
     recovery_timeout = req.get("recovery_timeout_seconds")
     if recovery_timeout is None:
         # Generous on purpose: under heavy load a scheduled run itself takes a while.
@@ -166,6 +207,7 @@ def build_plan(req: dict, reconcile_interval: int) -> tuple[dict | None, list[st
                                  "(не хватает денег) -> пополнил на $60 -> дождался зачисления -> оплатил второй заказ; "
                                  "в конце оба заказа оплачены, баланс 0"} if mode == "mixed" else None,
         "faults": {"purchase": purchase_counts, "topup": topup_counts},
+        "fault_pins": pins,
         "delay_seconds": delay_seconds,
         "reconcile_interval_seconds": reconcile_interval,
         "recovery_timeout_seconds": recovery_timeout,
@@ -221,6 +263,12 @@ class OpTestRun:
         self.prepare_started_at: str | None = None
         self.prepare_duration_ms: float | None = None
         self._final_evt: dict[str, asyncio.Event] = {}
+        # Timing of the runner's own HTTP requests: the last response of an op is attached to
+        # the next event it causes; the timeline gets a point on every change.
+        self._last_resp: dict[str, tuple[str, str]] = {}
+        self.inflight = 0
+        self.max_inflight = 0
+        self.tl: dict[str, list[dict]] = {"inflight": [], "waiting_credit": [], "active_chains": []}
         self.events: list[dict] = []
         self.seq = 0
         self.ops: dict[str, dict] = {}
@@ -245,6 +293,7 @@ class OpTestRun:
 
     def emit(self, op: dict, state: str, result: str | None = None) -> None:
         op["state"] = state
+        resp = self._last_resp.pop(op["op_id"], (None, None))  # set only if a response caused this
         if result is not None:
             op["result"] = result
         if state in FINAL_STATES:
@@ -261,6 +310,7 @@ class OpTestRun:
             "customer_id": op["customer_id"], "chain_id": op["chain_id"], "step": op["step"],
             "amount_cents": op["amount_cents"], "fault": op["fault"], "state": state,
             "result": op.get("result"), "credited_via": op.get("credited_via"),
+            "request_sent_at": resp[0], "response_at": resp[1],
         })
 
     def counters(self) -> dict:
@@ -409,16 +459,30 @@ class OpTestRun:
         # Purchase faults go to the step where they make sense: a lost response only
         # exists after a debit (steps pay_first / pay_second); a transient error can hit
         # any purchase step, including the expected rejection.
-        debit = [(i, "pay_first") for i in range(n)] + [(i, "pay_second") for i in range(n)]
+        # Pinned customers (fault_pins, 1-based) get their fault first; the rest of each
+        # fault's count is spread at random over the other customers, as without pins.
+        pins = plan.get("fault_pins") or {}
+        pinned_p = {(k - 1, PIN_STEP[f]): f for f, ks in pins.items() if f in PURCHASE_FAULTS for k in ks}
+        pinned_t = {k - 1: f for f, ks in pins.items() if f in TOPUP_FAULTS for k in ks}
+
+        def left(f: str, total: int, pinned: dict) -> int:
+            return total - sum(1 for x in pinned.values() if x == f)
+
+        debit = [(i, "pay_first") for i in range(n) if (i, "pay_first") not in pinned_p] + [
+            (i, "pay_second") for i in range(n)]
         rnd.shuffle(debit)
-        lost = debit[: pf["lost_response_after_debit"]]
-        rest = debit[pf["lost_response_after_debit"]:] + [(i, "pay_second_rejected") for i in range(n)]
+        n_lost = left("lost_response_after_debit", pf["lost_response_after_debit"], pinned_p)
+        lost = debit[:n_lost]
+        rest = debit[n_lost:] + [(i, "pay_second_rejected") for i in range(n)]
         rnd.shuffle(rest)
-        transient = rest[: pf["transient_before_debit"]]
-        pfaults = {k: "lost_response_after_debit" for k in lost}
+        transient = rest[: left("transient_before_debit", pf["transient_before_debit"], pinned_p)]
+        pfaults = dict(pinned_p)
+        pfaults.update({k: "lost_response_after_debit" for k in lost})
         pfaults.update({k: "transient_before_debit" for k in transient})
-        t_labels = [f for f in TOPUP_FAULTS for _ in range(tf[f])] + [None] * tf["none"]
+        t_labels = [f for f in TOPUP_FAULTS for _ in range(left(f, tf[f], pinned_t))] + [None] * tf["none"]
         rnd.shuffle(t_labels)
+        topup_fault = dict(pinned_t)
+        topup_fault.update(zip([i for i in range(n) if i not in pinned_t], t_labels))
 
         prefix = new_id("cust_op")
         for i in range(n):
@@ -428,7 +492,7 @@ class OpTestRun:
                 "chain_id": chain_id, "customer_id": cid, "index": i, "status": "queued", "step": None,
                 "reason": None, "op_ids": [], "order_ids": [f"{cid}_a", f"{cid}_b"],
                 "faults": {step: pfaults.get((i, step)) for step in ("pay_first", "pay_second_rejected", "pay_second")}
-                | {"topup": t_labels[i]},
+                | {"topup": topup_fault[i]},
                 "ledger_cents": None, "balance_cents": None, "ok": None,
             }
         self.sem = asyncio.Semaphore(plan["concurrency"])
@@ -487,6 +551,7 @@ class OpTestRun:
             return
         ch["status"] = "running"
         self.wallets_active += 1
+        self._point("active_chains", self.wallets_active)
         self.max_wallets_active = max(self.max_wallets_active, self.wallets_active)
         try:
             a, b = ch["order_ids"]
@@ -516,6 +581,7 @@ class OpTestRun:
             ch["status"], ch["reason"] = "failed", f"ошибка раннера: {type(exc).__name__}"
         finally:
             self.wallets_active -= 1
+            self._point("active_chains", self.wallets_active)
 
     def _expect(self, ch: dict, op: dict, state: str) -> bool:
         if op["state"] == state:
@@ -590,7 +656,11 @@ class OpTestRun:
               "state": "sent", "result": None, "credited_via": None, "attempts": 0,
               "order_id": order_id,
               "topup_id": None, "operator_payment_id": None,
-              "sent_at": _now(), "finished_at": None, "latency_ms": None}
+              "sent_at": _now(), "finished_at": None, "latency_ms": None,
+              # Every HTTP request of this op: [{step_request, sent_at, response_at, http_status}].
+              "attempts_log": [],
+              # When the database recorded the result: orders.paid_at / topups.credited_at.
+              "db_recorded_at": None}
         self.ops[op_id] = op
         self._t0[op_id] = time.perf_counter()
         return op
@@ -607,9 +677,15 @@ class OpTestRun:
         finally:
             sem.release()
 
-    async def _post(self, url: str, json: dict, headers: dict) -> tuple[int, dict]:
+    async def _post(self, url: str, json: dict, headers: dict, op: dict | None = None,
+                    label: str | None = None) -> tuple[int, dict]:
+        sent_at, code = _now(), 0
+        self.inflight += 1
+        self.max_inflight = max(self.max_inflight, self.inflight)
+        self._point("inflight", self.inflight)
         try:
             r = await self.http.post(f"{self.base}{url}", json=json, headers=headers, timeout=60)
+            code = r.status_code
             try:
                 body = r.json()
             except ValueError:
@@ -618,7 +694,36 @@ class OpTestRun:
         except httpx.HTTPError as exc:
             return 0, {"error": type(exc).__name__}
         finally:
+            self.inflight -= 1
+            self._point("inflight", self.inflight)
             self.t_last_response, self.last_response_at = time.perf_counter(), _now()
+            if op is not None:
+                op["attempts_log"].append({"step_request": label, "sent_at": sent_at,
+                                           "response_at": self.last_response_at, "http_status": code})
+                self._last_resp[op["op_id"]] = (sent_at, self.last_response_at)
+
+    def _point(self, series: str, n: int) -> None:
+        if self.t_send_start is not None:
+            self.tl[series].append({"t_ms": round((time.perf_counter() - self.t_send_start) * 1000, 1), "n": n})
+
+    def timeline_view(self, max_points: int) -> dict:
+        def thin(pts: list[dict]) -> list[dict]:
+            # Keep the lowest and highest point of each bucket so peaks survive thinning.
+            if len(pts) <= max_points:
+                return pts
+            size = -(-len(pts) * 2 // max_points)
+            out = []
+            for i in range(0, len(pts), size):
+                b = pts[i: i + size]
+                lo, hi = min(b, key=lambda p: p["n"]), max(b, key=lambda p: p["n"])
+                out.extend([lo] if lo is hi else sorted((lo, hi), key=lambda p: p["t_ms"]))
+            return out
+
+        return {"run_id": self.run_id, "status": self.status, "sending_started_at": self.sending_started_at,
+                "concurrency": self.plan["concurrency"], "max_inflight": self.max_inflight,
+                "thinned": any(len(v) > max_points for v in self.tl.values()),
+                "inflight": thin(self.tl["inflight"]), "waiting_credit": thin(self.tl["waiting_credit"]),
+                "active_chains": thin(self.tl["active_chains"]) if self.mixed else None}
 
     async def _purchase(self, op: dict) -> None:
         self.emit(op, "sent", "запрос оплаты отправлен")
@@ -629,8 +734,9 @@ class OpTestRun:
         while op["attempts"] < MAX_ATTEMPTS:
             op["attempts"] += 1
             code, body = await self._post(f"/api/orders/{op['order_id']}/pay", {"customer_id": op["customer_id"]},
-                                          headers)
+                                          headers, op, "pay")
             if code == 200:
+                op["db_recorded_at"] = (body.get("order") or {}).get("paid_at")
                 if body.get("replayed"):
                     self.emit(op, "done", "повтор с тем же ключом вернул сохранённый результат, второго списания нет")
                 elif op["attempts"] > 1:
@@ -662,7 +768,8 @@ class OpTestRun:
         for attempt in range(1, MAX_ATTEMPTS + 1):
             op["attempts"] = attempt
             code, body = await self._post("/api/topups", {"customer_id": op["customer_id"],
-                                                          "amount_cents": op["amount_cents"]}, headers)
+                                                          "amount_cents": op["amount_cents"]}, headers,
+                                          op, "create_topup")
             if code == 200:
                 break
             if code and code < 500:
@@ -681,13 +788,13 @@ class OpTestRun:
         code, res = await self._post(
             f"/mock/operator/payments/{op['operator_payment_id']}/complete",
             {"outcome": "succeeded", "webhook": mode, "delay_seconds": self.plan["delay_seconds"],
-             "background": True}, {})
+             "background": True}, {}, op, "operator_complete")
         if code != 200:
             self.emit(op, "not_recovered", f"оператор не подтвердил платёж: {code} {res.get('error', '')}")
             return
         topup = await self.app.state.shop.get_topup(op["topup_id"])
         if topup["credited"]:
-            self._credited(op, topup["credited_via"])
+            self._credited(op, topup["credited_via"], topup["credited_at"])
             return
         if op["fault"] == "webhook_lost":
             op["had_fault"] = True
@@ -700,11 +807,12 @@ class OpTestRun:
         else:  # deliver/duplicate: the webhook is on its way; stay in "processing"
             self.emit(op, "processing", "оператор подтвердил оплату, ждём вебхук")
         self.waiting[op["op_id"]] = asyncio.get_running_loop().time() + self.plan["recovery_timeout_seconds"]
+        self._point("waiting_credit", len(self.waiting))
         # The slot is released by the caller right after this returns.
 
-    def _credited(self, op: dict, via: str) -> None:
+    def _credited(self, op: dict, via: str, credited_at: str | None = None) -> None:
         """Final transition once the database shows the top-up credited."""
-        op["credited_via"] = via
+        op["credited_via"], op["db_recorded_at"] = via, credited_at
         how = "сверкой" if via == "reconciliation" else "вебхуком"
         if op["state"] == "recovering":
             self.emit(op, "done", f"восстановлено: зачислено {how}")
@@ -725,18 +833,20 @@ class OpTestRun:
                 async with self.app.state.engine.connect() as conn:
                     rows = (
                         await conn.execute(
-                            text("SELECT id, credited_via FROM topups WHERE id = ANY(:ids) AND credited"),
+                            text("SELECT id, credited_via, credited_at FROM topups WHERE id = ANY(:ids) AND credited"),
                             {"ids": list(by_topup)},
                         )
                     ).all()
                 for r in rows:
                     op = self.ops[by_topup[r.id]]
                     self.waiting.pop(op["op_id"], None)
-                    self._credited(op, r.credited_via)
+                    self._point("waiting_credit", len(self.waiting))
+                    self._credited(op, r.credited_via, r.credited_at.isoformat())
                 now = loop.time()
                 for op_id, deadline in list(self.waiting.items()):
                     if now > deadline:
                         self.waiting.pop(op_id)
+                        self._point("waiting_credit", len(self.waiting))
                         op = self.ops[op_id]
                         if op["state"] == "processing":
                             op["had_fault"] = True
@@ -756,12 +866,12 @@ class OpTestRun:
             return
         async with self.app.state.engine.connect() as conn:
             rows = (
-                await conn.execute(text("SELECT id, credited_via FROM topups WHERE id = ANY(:ids) AND credited"),
+                await conn.execute(text("SELECT id, credited_via, credited_at FROM topups WHERE id = ANY(:ids) AND credited"),
                                    {"ids": list(late)})
             ).all()
         for r in rows:
             op = late[r.id]
-            op["credited_via"] = r.credited_via
+            op["credited_via"], op["db_recorded_at"] = r.credited_via, r.credited_at.isoformat()
             op["recovered_late"] = True
             self.emit(op, "done", "восстановлено позже срока ожидания")
 

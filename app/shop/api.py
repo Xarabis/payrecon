@@ -343,6 +343,8 @@ class OpTestIn(BaseModel):
     initial_balance_cents: StrictInt | None = None
     recovery_timeout_seconds: StrictInt | None = Field(default=None, ge=1, le=600)
     seed: StrictInt = 1
+    # Mixed mode only: {"webhook_delay": [2]} gives customer No. 2 that fault for sure.
+    fault_pins: dict[StrictStr, list[StrictInt]] = Field(default_factory=dict)
 
 
 def _optest(request: Request):
@@ -408,6 +410,17 @@ async def optest_events(run_id: str, request: Request, after: int = 0, limit: in
     return {"run_id": run.run_id, "events": events, "next_after": events[-1]["seq"] if events else after,
             "has_more": len(run.events) > max(0, after) + len(events),
             "status": run.status, "phase": run.phase, "counters": run.counters(), "summary": run.summary()}
+
+
+@router.get("/optest/runs/{run_id}/timeline")
+async def optest_timeline(run_id: str, request: Request, max_points: int = 5000):
+    """How many runner HTTP requests were in flight (and, for top-ups, how many waited for a
+    credit; in mixed mode, how many customers were inside their chain) at each change.
+    t_ms counts from sending_started_at."""
+    run, err = _run_or_404(request, run_id)
+    if err:
+        return err
+    return run.timeline_view(max(10, min(max_points, 50_000)))
 
 
 @router.get("/optest/runs/{run_id}/chains")
