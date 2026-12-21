@@ -214,8 +214,17 @@ fieldset.faults input { width: 6rem; }
 @keyframes fresh { from { background: #f5f5f5; } to { background: #fff; } }
 @media (prefers-reduced-motion: reduce) { .card.fresh { animation: none; } }
 .ot-summary { margin-top: 20px; border-top: 1px solid var(--line); padding-top: 14px; }
-.ot-summary .grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px; }
+.ot-summary .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; }
 .ot-summary dt { font-size: 12px; color: var(--muted); }
 .ot-summary dd { margin: 2px 0 0; font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .ot-summary p { margin: 12px 0 0; font-size: 14px; }
 @media (max-width: 1000px) { .board { grid-template-columns: repeat(2, minmax(0, 1fr)); } .ot-faults, .ot-plan { grid-template-columns: 1fr; } .ot-summary .grid { grid-template-columns: repeat(2, 1fr); } }
+
+/* Смешанный запуск: цепочки покупателей */
+.ot-hint { border-left: 2px solid var(--line); padding: 2px 0 2px 12px; margin: 4px 0 8px; max-width: 760px; }
+.ot-hint p { margin: 0 0 6px; font-size: 14px; }
+.card .who { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; display: block; color: #111; }
+.card .step { color: var(--muted); display: block; }
+.ot-chains { margin: 0 0 10px; font-variant-numeric: tabular-nums; }
+.ot-summary h3 { font-size: 14px; margin: 16px 0 6px; }
+.chain-bad { color: #b91c1c; }

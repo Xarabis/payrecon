@@ -567,6 +567,16 @@ const FAULT_RU = {
   webhook_duplicate: "повторная доставка вебхука",
 };
 const KIND_RU = { purchase: "Покупка", topup: "Пополнение" };
+const STEP_RU = {
+  pay_first: "1. оплата первого заказа",
+  pay_second_rejected: "2. второй заказ: не хватает денег",
+  topup: "3. пополнение",
+  pay_second: "4. оплата второго заказа",
+};
+const CHAIN_RU = { queued: "в очереди", setup: "готовим кошелёк", running: "выполняет шаги", waiting_credit: "ждёт зачисления", done: "завершил", stopped: "остановлен", failed: "ошибка" };
+// cust_op_e0352efb32bcd13f_0001 -> «покупатель 0001»; полный id в подсказке и в списке
+const whoShort = (cid) => { const m = /_(\d+)$/.exec(cid || ""); return m ? `покупатель ${m[1]}` : cid; };
+const signed = (c) => (c > 0 ? "+" : c < 0 ? "−" : "") + money(Math.abs(c));
 const intVal = (id) => { const v = $(id).value.trim(); return /^\d+$/.test(v) ? Number(v) : NaN; };
 const mode = () => document.querySelector("input[name=ot-mode]:checked").value;
 
@@ -609,6 +619,7 @@ function syncFormVisibility() {
   $("#ot-purchases-wrap").hidden = $("#ot-topups-wrap").hidden = m !== "mixed";
   $("#ot-f-purchase").hidden = m === "topups";
   $("#ot-f-topup").hidden = m === "purchases";
+  $("#ot-chain-hint").hidden = m !== "mixed";
   const f = readForm();
   $("#ot-total-note").textContent = m === "mixed" && Number.isInteger(f.purchases + f.topups) ? `Всего операций: ${f.purchases + f.topups}` : "";
 }
@@ -649,7 +660,12 @@ async function loadPlan() {
         el("tbody", {}, rows.map(([key, n]) => el("tr", {}, el("td", {}, FAULT_RU[key] || key), el("td", { class: "num" }, n))))));
   });
   const notes = [];
-  if (plan.purchases) notes.push(`Стартовый баланс тестового покупателя ${money(plan.initial_balance_cents)}, ожидаемых штатных отказов по нехватке средств: ${plan.expected_rejections ?? 0}.`);
+  if (plan.chains) {
+    blocks.unshift(el("p", { style: "grid-column:1/-1;margin:0" },
+      el("strong", {}, `Покупателей: ${plan.chains}, у каждого свой кошелёк ${money(plan.chain.initial_balance_cents)}. `),
+      `Шаги каждого по порядку: оплата первого заказа ${money(plan.chain.order_cents)} → второй заказ ${money(plan.chain.order_cents)}, штатный отказ → пополнение ${money(plan.chain.topup_cents)} → после зачисления оплата второго заказа. Ожидаемый журнал кошелька: ${plan.chain.expected_ledger_cents.map(signed).join(", ")}, баланс в конце $0.00.`));
+    notes.push(`Ожидаемых штатных отказов по нехватке средств: ${plan.expected_rejections} (по одному на покупателя).`);
+  } else if (plan.purchases) notes.push(`Стартовый баланс тестового покупателя ${money(plan.initial_balance_cents)}, ожидаемых штатных отказов по нехватке средств: ${plan.expected_rejections ?? 0}.`);
   if (plan.topups) notes.push(`Потерянный вебхук восстанавливает только плановая сверка (каждые ${plan.reconcile_interval_seconds} с); срок ожидания восстановления ${plan.recovery_timeout_seconds} с.`);
   box.replaceChildren(...blocks, ...notes.map((x) => el("p", { class: "muted small", style: "grid-column:1/-1;margin:0" }, x)),
     ...(plan.warnings || []).map((w) => el("p", { class: "err" }, w)));
@@ -681,6 +697,8 @@ function resetBoard() {
     el("div", { class: "col c-" + k, "data-col": k }, el("h3", {}, title, el("b", { "data-count": k }, "0")), el("div", { class: "cards" }))));
   $("#ot-summary").hidden = true;
   $("#ot-list").replaceChildren(); $("#ot-list-count").textContent = "";
+  $("#ot-chains").hidden = true; $("#ot-chains-wrap").hidden = true;
+  $("#ot-chains-list").replaceChildren(); $("#ot-chains-count").textContent = "";
 }
 
 function resultText(e) {
@@ -692,7 +710,9 @@ function resultText(e) {
 function card(e, fresh) {
   return el("div", { class: "card" + (fresh ? " fresh" : "") },
     el("span", { class: "id" }, e.op_id),
+    e.customer_id && e.chain_id ? el("span", { class: "who", title: e.customer_id }, whoShort(e.customer_id)) : null,
     el("span", { class: "kind" }, `${KIND_RU[e.kind] || e.kind} ${money(e.amount_cents)}`),
+    e.step && STEP_RU[e.step] ? el("span", { class: "step" }, STEP_RU[e.step]) : null,
     e.fault && e.fault !== "none" ? el("span", { class: "fault" }, FAULT_RU[e.fault] || e.fault) : null,
     resultText(e) ? el("span", { class: "res" }, resultText(e)) : null);
 }
@@ -726,6 +746,21 @@ function applyEvents(events, counters) {
     const n = counters?.[k] ?? (colOrder[k] || []).length;
     document.querySelector(`[data-count="${k}"]`).textContent = n;
   }
+  renderChainCounters(counters);
+}
+
+// Строка над доской: где сейчас покупатели (только смешанный запуск)
+function renderChainCounters(c) {
+  const box = $("#ot-chains");
+  const ch = c?.chains;
+  if (!ch || !ch.planned) { box.hidden = true; return; }
+  box.hidden = false;
+  box.replaceChildren(
+    el("strong", {}, `Покупателей ${ch.planned}`),
+    ` · одновременно активны кошельков: ${c.wallets_active ?? 0}` +
+    ` · готовим кошелёк: ${ch.setup ?? 0} · выполняют шаги: ${ch.running ?? 0} · ждут зачисления: ${ch.waiting_credit ?? 0}` +
+    ` · завершили: ${ch.done ?? 0}` + (ch.queued ? ` · в очереди: ${ch.queued}` : "") +
+    (ch.stopped ? ` · остановлены: ${ch.stopped}` : "") + (ch.failed ? ` · ошибка: ${ch.failed}` : ""));
 }
 
 $("#ot-form").addEventListener("submit", async (ev) => {
@@ -773,6 +808,7 @@ $("#ot-form").addEventListener("submit", async (ev) => {
   running = false; updateRunButton();
   $("#ot-stop").disabled = true;
   if (st) renderSummary(st);
+  if (st?.summary?.chains_planned) { $("#ot-chains-wrap").hidden = false; loadChains(false); }
   refresh();
 });
 
@@ -813,7 +849,17 @@ function renderSummary(st) {
       cell("Двойных списаний / зачислений", `${s.double_charges ?? "—"} / ${s.double_credits ?? "—"}`),
       cell("Зачислено: вебхук / сверка", `${s.credited_by_webhook ?? "—"} / ${s.credited_by_reconciliation ?? "—"}`),
       cell("Все заявки отправлены и получили ответ API за", secs(s.submit_duration_ms)),
-      cell("Последняя операция завершилась через", secs(s.complete_duration_ms))),
+      cell("Последняя операция завершилась через", secs(s.complete_duration_ms)),
+      ...(s.chains_planned ? [
+        cell("Разных кошельков участвовало", s.wallets_used),
+        cell("Цепочки сошлись: −80, +60, −80, баланс 0", `${s.chains_ok ?? "—"} из ${s.chains_planned}`),
+        cell("Цепочки не сошлись", s.chains_mismatch),
+      ] : [])),
+    s.chains_planned ? el("p", { class: s.chains_mismatch ? "chain-bad" : "" },
+      s.chains_mismatch
+        ? `Не сошлись цепочки: ${(s.chains_mismatch_ids || []).slice(0, 20).join(", ")}${(s.chains_mismatch_ids || []).length > 20 ? " и другие" : ""}. Подробно в списке «Покупатели и их цепочки».`
+        : `У всех ${s.chains_ok} покупателей${s.chains_stopped ? ", прошедших цепочку до конца," : ""} журнал кошелька ровно −$80.00, +$60.00, −$80.00 и баланс $0.00.` +
+          (s.chains_stopped ? ` Остановлено до конца цепочки: ${s.chains_stopped}.` : "")) : null,
     faultRows.length ? el("table", {},
       el("thead", {}, el("tr", {}, el("th", {}, "Сбой"), el("th", { class: "num" }, stopped ? "Назначено среди отправленных" : "Назначено"), el("th", { class: "num" }, "Фактически"))),
       el("tbody", {}, faultRows.map((k) => el("tr", {}, el("td", {}, FAULT_RU[k] || k), el("td", { class: "num" }, fa[k] ?? "—"), el("td", { class: "num" }, fx[k] ?? "—"))))) : null,
@@ -832,6 +878,7 @@ async function loadList(append) {
   const q = new URLSearchParams({ limit: "100", offset: String(listOffset) });
   if ($("#ot-filter-state").value) q.set("state", $("#ot-filter-state").value);
   if ($("#ot-filter-kind").value) q.set("kind", $("#ot-filter-kind").value);
+  if ($("#ot-filter-customer").value.trim()) q.set("customer_id", $("#ot-filter-customer").value.trim());
   const r = await api("GET", `/api/optest/runs/${enc(runId)}/ops?${q}`);
   if (!r.ok) { $("#ot-list-count").textContent = `Не загрузилось: ${errText(r)}.`; return; }
   const items = r.data.items || r.data;
@@ -839,7 +886,8 @@ async function loadList(append) {
   const STATE_RU = Object.fromEntries(COLS);
   const rows = items.map((o) => el("tr", {},
     el("td", {}, el("code", {}, o.op_id)),
-    el("td", {}, KIND_RU[o.kind] || o.kind),
+    el("td", {}, o.customer_id ? el("code", {}, o.customer_id) : "—"),
+    el("td", {}, (KIND_RU[o.kind] || o.kind) + (o.step && STEP_RU[o.step] ? `, ${STEP_RU[o.step]}` : "")),
     el("td", { class: "num" }, money(o.amount_cents)),
     el("td", {}, FAULT_RU[o.fault] || o.fault || "—"),
     el("td", {}, STATE_RU[o.state] || o.state),
@@ -850,6 +898,32 @@ async function loadList(append) {
   $("#ot-list-more").hidden = listOffset >= total;
 }
 $("#ot-list-load").addEventListener("click", () => loadList(false));
+
+// --- Покупатели и их цепочки (смешанный запуск) ---
+let chainsOffset = 0;
+async function loadChains(append) {
+  if (!runId) return;
+  if (!append) chainsOffset = 0;
+  const q = new URLSearchParams({ limit: "100", offset: String(chainsOffset) });
+  const f = $("#ot-chains-filter").value;
+  if (f) { const [k, v] = f.split("="); q.set(k, v); }
+  const r = await api("GET", `/api/optest/runs/${enc(runId)}/chains?${q}`);
+  if (!r.ok) { $("#ot-chains-count").textContent = `Не загрузилось: ${errText(r)}.`; return; }
+  const items = r.data.items || [];
+  const rows = items.map((c) => el("tr", {},
+    el("td", {}, el("code", {}, c.customer_id)),
+    el("td", {}, c.chain_id),
+    el("td", {}, (CHAIN_RU[c.status] || c.status) + (c.step && c.status !== "done" ? `, шаг: ${STEP_RU[c.step] || c.step}` : "") + (c.reason ? ` (${c.reason})` : "")),
+    el("td", {}, c.ledger_cents ? c.ledger_cents.map(signed).join(", ") : "—"),
+    el("td", { class: "num" }, c.balance_cents == null ? "—" : money(c.balance_cents)),
+    el("td", { class: c.ok === false ? "chain-bad" : "" }, c.ok == null ? "—" : c.ok ? "да" : "нет")));
+  if (append) $("#ot-chains-list").append(...rows); else $("#ot-chains-list").replaceChildren(...rows);
+  chainsOffset += items.length;
+  $("#ot-chains-count").textContent = `Показано ${chainsOffset} из ${r.data.total ?? items.length}`;
+  $("#ot-chains-more").hidden = chainsOffset >= (r.data.total ?? 0);
+}
+$("#ot-chains-load").addEventListener("click", () => loadChains(false));
+$("#ot-chains-more").addEventListener("click", () => loadChains(true));
 $("#ot-list-more").addEventListener("click", () => loadList(true));
 
 // --- Технические детали (только чтение) ---

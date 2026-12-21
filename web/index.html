@@ -70,7 +70,7 @@
   <!-- ============ Тест операций ============ -->
   <main id="view-demo" class="view page wide" hidden>
     <h1>Тест операций</h1>
-    <p class="muted">Прогон идёт на отдельном тестовом покупателе с собственными заказами и деньгами: баланс и заказы покупателя он не меняет.</p>
+    <p class="muted">Прогон идёт на отдельных тестовых покупателях с собственными заказами и деньгами (в смешанном запуске у каждого свой кошелёк): обычный кошелёк покупателя он не меняет.</p>
     <p id="sched" class="small sched">Расписание сверки загружается…</p>
 
     <form id="ot-form" class="ot-form" novalidate>
@@ -80,6 +80,11 @@
         <label><input type="radio" name="ot-mode" value="topups"> Пополнения</label>
         <label><input type="radio" name="ot-mode" value="mixed"> Смешанный запуск</label>
       </fieldset>
+
+      <div id="ot-chain-hint" class="ot-hint" hidden>
+        <p><strong>Подсказка для проверяющего.</strong> У покупателя баланс 100 -&gt; купил первый заказ за 80 осталось 20 -&gt; решил купить второй за 80 но денег не хватило -&gt; пополнил на 60 -&gt; дождался зачисления и оплатил тот же второй заказ. В конце оба заказа оплачены и баланс 0. Таких покупателей несколько и они делают это одновременно каждый со своим кошельком.</p>
+        <p class="muted small">Число покупателей = меньшее из «Пополнений» и «Покупок» / 3: на каждого 3 покупки (первый заказ, отказ на второй, второй заказ) и 1 пополнение. Сбои ставятся на свой шаг цепочки: при потерянном вебхуке покупатель ждёт плановую сверку и только после зачисления оплачивает второй заказ.</p>
+      </div>
 
       <div class="ot-row">
         <label id="ot-total-wrap">Всего операций <input id="ot-total" type="number" min="1" max="5000" step="1" value="200" inputmode="numeric"></label>
@@ -114,10 +119,33 @@
     </form>
 
     <section id="ot-board-wrap" hidden>
+      <p id="ot-chains" class="small ot-chains" hidden></p>
       <div id="ot-board" class="board"></div>
       <p class="muted small">На доске последние карточки каждой колонки. Полный список ниже, по фильтру.</p>
 
       <div id="ot-summary" class="ot-summary" hidden></div>
+
+      <details id="ot-chains-wrap" hidden>
+        <summary>Покупатели и их цепочки</summary>
+        <div class="toolbar">
+          <label>Показать
+            <select id="ot-chains-filter">
+              <option value="">все</option>
+              <option value="ok=true">сошлись</option>
+              <option value="ok=false">не сошлись</option>
+              <option value="status=waiting_credit">ждут зачисления</option>
+              <option value="status=stopped">остановлены</option>
+            </select>
+          </label>
+          <button type="button" id="ot-chains-load">Показать</button>
+          <span id="ot-chains-count" class="muted small"></span>
+        </div>
+        <table>
+          <thead><tr><th>Покупатель</th><th>Цепочка</th><th>Состояние</th><th>Журнал кошелька</th><th class="num">Баланс</th><th>Сошлось</th></tr></thead>
+          <tbody id="ot-chains-list"></tbody>
+        </table>
+        <button type="button" id="ot-chains-more" hidden>Ещё</button>
+      </details>
 
       <details id="ot-list-wrap">
         <summary>Полный список операций</summary>
@@ -137,11 +165,12 @@
           <label>Тип
             <select id="ot-filter-kind"><option value="">все</option><option value="purchase">покупки</option><option value="topup">пополнения</option></select>
           </label>
+          <label>Покупатель <input id="ot-filter-customer" type="text" placeholder="cust_op_…" size="22"></label>
           <button type="button" id="ot-list-load">Показать</button>
           <span id="ot-list-count" class="muted small"></span>
         </div>
         <table>
-          <thead><tr><th>ID</th><th>Тип</th><th class="num">Сумма</th><th>Сбой</th><th>Состояние</th><th>Фактический результат</th></tr></thead>
+          <thead><tr><th>ID</th><th>Покупатель</th><th>Тип</th><th class="num">Сумма</th><th>Сбой</th><th>Состояние</th><th>Фактический результат</th></tr></thead>
           <tbody id="ot-list"></tbody>
         </table>
         <button type="button" id="ot-list-more" hidden>Ещё</button>
