@@ -67,6 +67,9 @@ def order_json(r) -> dict:
 class Shop:
     def __init__(self, engine: AsyncEngine):
         self.engine = engine
+        # In-process callbacks (topup_id, credited_via, credited_at) called right after a
+        # credit commits. The operations test uses it instead of waiting for its DB poll.
+        self.credit_listeners: set = set()
 
     # ---------- customers ----------
 
@@ -202,9 +205,21 @@ class Shop:
                 return "marked_failed" if res.rowcount else "already_failed"
             if status != "succeeded":
                 return "mismatch"
-            return await self._credit(conn, topup_id, operator_payment_id, source)
+            info: dict = {}
+            result = await self._credit(conn, topup_id, operator_payment_id, source, info)
+        if result == "credited":  # committed by now
+            self._notify_credit(topup_id, source, info["credited_at"])
+        return result
 
-    async def _credit(self, conn: AsyncConnection, topup_id: str, operator_payment_id: str, source: str) -> str:
+    def _notify_credit(self, topup_id: str, source: str, credited_at: str) -> None:
+        for cb in list(self.credit_listeners):
+            try:
+                cb(topup_id, source, credited_at)
+            except Exception:  # a listener must never break crediting
+                log.exception("credit listener failed for %s", topup_id)
+
+    async def _credit(self, conn: AsyncConnection, topup_id: str, operator_payment_id: str, source: str,
+                      info: dict | None = None) -> str:
         # The WHERE clause is the idempotency gate: under concurrent delivery (webhook +
         # reconciliation, duplicate webhooks) the second transaction blocks on the row
         # lock, re-checks `credited = false` after the first commits and updates nothing.
@@ -219,7 +234,7 @@ class Shop:
                            credited_at = now(), updated_at = now(), operator_payment_id = :op,
                            failure_reason = NULL
                      WHERE id = :id AND credited = false
-                 RETURNING customer_id, amount_cents
+                 RETURNING customer_id, amount_cents, credited_at
                     """
                 ),
                 {"id": topup_id, "src": source, "op": operator_payment_id},
@@ -243,6 +258,8 @@ class Shop:
             {"c": row.customer_id, "a": row.amount_cents, "b": balance, "ref": topup_id, "src": source},
         )
         log.info("credited %s (%s cents) via %s", topup_id, row.amount_cents, source)
+        if info is not None:
+            info["credited_at"] = _iso(row.credited_at)
         return "credited"
 
     async def mark_topup_failed(self, topup_id: str, reason: str) -> None:

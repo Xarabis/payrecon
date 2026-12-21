@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 from urllib.parse import quote
@@ -400,16 +401,26 @@ async def optest_stop(run_id: str, request: Request):
     if run.status == "running":
         run.stop_requested = True
         run.status = "stopping"
+        run.wake()
     return {"run_id": run.run_id, "status": run.status}
 
 
 @router.get("/optest/runs/{run_id}/events")
-async def optest_events(run_id: str, request: Request, after: int = 0, limit: int = 500):
+async def optest_events(run_id: str, request: Request, after: int = 0, limit: int = 500, wait_ms: int = 0):
+    """wait_ms > 0 is a long poll: with nothing after `after`, the answer waits for the first
+    new event, a status change or wait_ms (at most 30 s), whichever comes first."""
     from app.shop.optest import EVENTS_PAGE_MAX
 
     run, err = _run_or_404(request, run_id)
     if err:
         return err
+    wait_ms = max(0, min(wait_ms, 30_000))
+    if wait_ms and len(run.events) <= max(0, after) and run.finished_at is None:
+        changed = run.changed()
+        try:
+            await asyncio.wait_for(changed.wait(), wait_ms / 1000)
+        except asyncio.TimeoutError:
+            pass
     limit = max(1, min(limit, EVENTS_PAGE_MAX))
     # seq starts at 1 and events are appended in seq order, so seq N is at index N-1.
     events = run.events[max(0, after): max(0, after) + limit]

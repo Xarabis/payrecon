@@ -2,6 +2,7 @@
 when the database recorded the result, how many requests were in flight, and that slots go
 to steps in the order they became ready (FIFO), not batch by batch. Plus fault_pins."""
 
+import asyncio
 from datetime import datetime
 
 from tests.test_optest import _all_events, _wait
@@ -110,3 +111,57 @@ async def test_fault_pins_validation(client):
     r = await client.post("/api/optest/plan", json={"mode": "purchases", "purchases": 10, "concurrency": 2,
                                                     "fault_pins": {"transient_before_debit": [1]}})
     assert r.status_code == 400 and "только для смешанного" in r.json()["reasons"][0]
+
+
+async def test_credit_wakes_the_runner_without_waiting_for_the_poll(app, client):
+    """A credit (webhook, delayed webhook or reconciliation) marks the top-up done right after
+    it commits, not on the next 0.25 s DB poll."""
+    loop_task = asyncio.create_task(app.state.reconciler.loop(1))
+    try:
+        r = await client.post("/api/optest/runs", json={
+            "mode": "topups", "topups": 20, "concurrency": 5,
+            "faults": {"topup": {"webhook_delay": 20, "delay_seconds": 1, "webhook_lost": 20}}})
+        run = await _wait(client, r.json()["run_id"])
+    finally:
+        loop_task.cancel()
+    assert run["summary"]["credited_by_reconciliation"] >= 1 and run["summary"]["not_recovered"] == 0, run
+    ops = await _ops(client, run["run_id"])
+    waited = [o for o in ops if o["fault"] in ("webhook_delay", "webhook_lost")]
+    assert len(waited) == 8
+    lags = [(T(o["finished_at"]) - T(o["db_recorded_at"])).total_seconds() for o in ops]
+    assert all(lag >= 0 for lag in lags) and max(lags) < 0.1, sorted(lags)[-5:]
+
+
+async def test_events_long_poll(client):
+    """wait_ms holds the request until the next event (or the timeout) instead of answering
+    empty right away."""
+    r = await client.post("/api/optest/runs", json={
+        "mode": "mixed", "purchases": 3, "topups": 1, "concurrency": 1,
+        "faults": {"topup": {"delay_seconds": 2}}, "fault_pins": {"webhook_delay": [1]}})
+    run_id = r.json()["run_id"]
+    loop = asyncio.get_running_loop()
+    while True:  # wait for the quiet part: the top-up waits for its delayed webhook
+        ops = await _ops(client, run_id)
+        if any(o["kind"] == "topup" and o["state"] == "recovering" for o in ops):
+            break
+        await asyncio.sleep(0.02)
+    events, page = await _all_events(client, run_id)
+    after = page["next_after"]
+
+    t = loop.time()
+    page = (await client.get(f"/api/optest/runs/{run_id}/events?after={after}&wait_ms=300")).json()
+    assert page["events"] == [] and 0.25 <= loop.time() - t < 1.5  # nothing new: answered at the timeout
+
+    t = loop.time()
+    page = (await client.get(f"/api/optest/runs/{run_id}/events?after={after}&wait_ms=10000")).json()
+    elapsed = loop.time() - t
+    assert page["events"] and 0.3 < elapsed < 5, elapsed
+    first = page["events"][0]
+    assert first["step"] == "topup" and first["state"] == "done", first
+    assert (T(page["server_now"]) - T(first["ts"])).total_seconds() < 0.2
+
+    run = await _wait(client, run_id)
+    t = loop.time()
+    page = (await client.get(f"/api/optest/runs/{run_id}/events?after={run['counters']['sent_total'] * 99}"
+                             f"&wait_ms=10000")).json()
+    assert loop.time() - t < 0.5 and page["status"] == "done"  # finished run: no waiting

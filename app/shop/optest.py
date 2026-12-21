@@ -266,6 +266,9 @@ class OpTestRun:
         # Timing of the runner's own HTTP requests: the last response of an op is attached to
         # the next event it causes; the timeline gets a point on every change.
         self._last_resp: dict[str, tuple[str, str]] = {}
+        self._by_topup: dict[str, str] = {}  # topup_id -> op_id
+        # Replaced on every change; long-polling readers wait on the current one.
+        self._changed = asyncio.Event()
         self.inflight = 0
         self.max_inflight = 0
         self.tl: dict[str, list[dict]] = {"inflight": [], "waiting_credit": [], "active_chains": []}
@@ -312,6 +315,24 @@ class OpTestRun:
             "result": op.get("result"), "credited_via": op.get("credited_via"),
             "request_sent_at": resp[0], "response_at": resp[1],
         })
+        self.wake()
+
+    def wake(self) -> None:
+        """Release long-polling readers of /events (new event or status change)."""
+        self._changed.set()
+        self._changed = asyncio.Event()
+
+    def changed(self) -> asyncio.Event:
+        return self._changed
+
+    def _on_credit(self, topup_id: str, via: str, credited_at: str) -> None:
+        """Called by the shop right after a credit commits (webhook or reconciliation), so a
+        waiting top-up becomes done at once; the DB poll in _watch stays as a safety net."""
+        op_id = self._by_topup.get(topup_id)
+        if op_id is None or self.waiting.pop(op_id, None) is None:
+            return
+        self._point("waiting_credit", len(self.waiting))
+        self._credited(self.ops[op_id], via, credited_at)
 
     def counters(self) -> dict:
         c = {s: 0 for s in STATES}
@@ -403,6 +424,8 @@ class OpTestRun:
 
     async def execute(self, http: httpx.AsyncClient, base_url: str) -> None:
         self.http, self.base = http, base_url
+        shop = self.app.state.shop
+        shop.credit_listeners.add(self._on_credit)
         try:
             if self.mixed:
                 watcher = await self._run_chains()
@@ -426,8 +449,10 @@ class OpTestRun:
             log.exception("operations test %s failed", self.run_id)
             self.status, self.error, self.phase = "failed", f"{type(exc).__name__}: {exc}", "Ошибка"
         finally:
+            shop.credit_listeners.discard(self._on_credit)
             self.launch_done = True
             self.finished_at = _now()
+            self.wake()
 
     async def _run_single_wallet(self) -> asyncio.Task:
         await self._setup()
@@ -780,6 +805,7 @@ class OpTestRun:
             self.emit(op, "not_recovered", "не удалось создать заявку")
             return
         op["topup_id"], op["operator_payment_id"] = body["id"], body["operator_payment_id"]
+        self._by_topup[op["topup_id"]] = op["op_id"]
         self.emit(op, "processing", "заявка создана, покупатель платит у оператора")
 
         mode = WEBHOOK_MODE[op["fault"]]
