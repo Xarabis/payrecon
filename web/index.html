@@ -47,15 +47,16 @@
   <!-- ============ История ============ -->
   <main id="view-history" class="view page" hidden>
     <h1>История</h1>
-    <p class="muted">Доступно <strong id="h-balance">—</strong>. Каждая строка ниже изменила баланс.</p>
+    <p class="muted">Доступно <strong id="h-balance">—</strong>. В журнале только реальные движения денег: каждая строка изменила баланс.</p>
     <table>
       <thead><tr><th>Когда</th><th>Операция</th><th>Как зачислено</th><th class="num">Сумма</th><th class="num">Остаток после</th></tr></thead>
       <tbody id="ledger"></tbody>
     </table>
 
-    <h2 class="section">Пополнения</h2>
+    <h2 class="section">Заявки на пополнение, которые ещё не изменили баланс</h2>
+    <p class="muted small">Ожидающие и отклонённые. Зачисленные пополнения видны в журнале выше.</p>
     <table>
-      <thead><tr><th>Создано</th><th class="num">Сумма</th><th>Для заказа</th><th>Статус</th><th>Зачислено</th><th></th></tr></thead>
+      <thead><tr><th>Создано</th><th class="num">Сумма</th><th>Для заказа</th><th>Статус</th><th></th></tr></thead>
       <tbody id="h-topups"></tbody>
     </table>
 
@@ -69,85 +70,123 @@
   <!-- ============ Демо для проверяющего ============ -->
   <main id="view-demo" class="view page" hidden>
     <h1>Демо для проверяющего</h1>
-    <p class="muted">Технические инструменты. Переход сюда и обратно не меняет баланс и выбранный заказ.</p>
+    <p class="muted">Сценарии идут на отдельных тестовых покупателях: баланс и заказы покупателя они не меняют.</p>
 
-    <h2 class="section">Ответ оператора в форме покупателя</h2>
-    <p class="muted small">Что произойдёт, когда покупатель нажмёт «Подтвердить пополнение» на экране оформления. Настройка хранится в этом браузере.</p>
-    <div class="toolbar">
-      <label>Режим
-        <select id="d-checkout-mode">
-          <option value="succeeded:deliver">успех, вебхук сразу (обычный случай)</option>
-          <option value="succeeded:delay">успех, вебхук через 30 с (задержка)</option>
-          <option value="succeeded:drop">успех, вебхук потерян (поможет только сверка)</option>
-          <option value="failed:deliver">отказ оператора</option>
-        </select>
-      </label>
-    </div>
+    <!-- Сценарий: потерянный вебхук -->
+    <section class="scenario">
+      <h2>Проверить потерянный вебхук</h2>
+      <p class="muted small">Оператор подтверждает пополнение на $10, но вебхук теряется. Магазин ничего не делает вручную: платёж должна найти плановая автосверка. Потом оператор присылает тот же вебхук с опозданием.</p>
+      <p id="sched" class="small sched">Расписание сверки загружается…</p>
+      <button type="button" id="lw-run">Запустить сценарий</button>
+      <ol id="lw-steps" class="steps" hidden>
+        <li data-step="1"><span class="mark" aria-hidden="true"></span><span class="txt">Оператор подтвердил платёж</span></li>
+        <li data-step="2"><span class="mark" aria-hidden="true"></span><span class="txt">Вебхук не дошёл, магазин ждёт</span></li>
+        <li data-step="3"><span class="mark" aria-hidden="true"></span><span class="txt">Автосверка нашла и зачислила платёж</span></li>
+        <li data-step="4"><span class="mark" aria-hidden="true"></span><span class="txt">Поздний вебхук получен</span></li>
+      </ol>
+      <p id="lw-result" class="result-line" hidden></p>
+    </section>
 
-    <h2 class="section">1. Платежи: магазин и оператор</h2>
-    <p class="muted small">Выберите платёж, затем завершите его у оператора с нужной судьбой вебхука или пришлите вебхук повторно.</p>
-    <table>
-      <thead><tr><th></th><th>Пополнение</th><th>Платёж у оператора</th><th class="num">Сумма</th><th>У оператора</th><th>В магазине</th><th>Зачислено</th></tr></thead>
-      <tbody id="d-payments"></tbody>
-    </table>
-    <div class="toolbar">
-      <span id="d-selected" class="muted small">Платёж не выбран</span>
-      <label>Исход
-        <select id="d-outcome"><option value="succeeded">успех</option><option value="failed">отказ</option></select>
-      </label>
-      <label>Вебхук
-        <select id="d-webhook">
-          <option value="deliver">доставить сразу</option>
-          <option value="drop">потерять</option>
-          <option value="delay">задержать на 30 с</option>
-          <option value="duplicate">доставить дважды</option>
-        </select>
-      </label>
-      <button type="button" id="d-complete" disabled>Завершить у оператора</button>
-      <button type="button" id="d-redeliver" disabled>Прислать вебхук повторно</button>
-    </div>
-    <div class="toolbar">
-      <label>Новая заявка, $ <input id="d-new-amount" type="number" min="0.01" step="0.01" value="10"></label>
-      <button type="button" id="d-new">Создать заявку без оплаты</button>
-    </div>
-    <div id="d-pay-result" class="status" hidden></div>
+    <!-- Сценарий: проверка сбоев -->
+    <section class="scenario">
+      <h2>Проверка сбоев</h2>
+      <p class="muted small">20 тестовых пополнений подтверждаются у оператора, часть уведомлений мок по-настоящему теряет или задерживает. Затем автосверка восстанавливает пропущенное.</p>
+      <div class="toolbar">
+        <fieldset class="seg">
+          <legend>Тип сбоя</legend>
+          <label><input type="radio" name="fc-fault" value="drop" checked> Потеря вебхука</label>
+          <label><input type="radio" name="fc-fault" value="delay"> Задержка на 10 с</label>
+        </fieldset>
+        <fieldset class="seg">
+          <legend>Доля уведомлений со сбоем</legend>
+          <label><input type="radio" name="fc-ratio" value="0"> 0%</label>
+          <label><input type="radio" name="fc-ratio" value="25" checked> 25%</label>
+          <label><input type="radio" name="fc-ratio" value="50"> 50%</label>
+          <label><input type="radio" name="fc-ratio" value="100"> 100%</label>
+        </fieldset>
+        <button type="button" id="fc-run">Запустить проверку</button>
+      </div>
+      <p id="fc-progress" class="progress small" hidden></p>
+      <dl id="fc-summary" class="summary-grid" hidden></dl>
+      <p id="fc-result" class="result-line" hidden></p>
+    </section>
 
-    <h2 class="section">2. Сверка с оператором</h2>
-    <p class="muted small">Запрашивает операции у оператора напрямую, без вебхуков, и зачисляет пропущенные пополнения.</p>
-    <button type="button" id="d-reconcile">Запустить сверку</button>
-    <div id="d-recon-result" class="status" hidden></div>
-    <table>
-      <thead><tr><th>Запуск</th><th>Как</th><th class="num">Проверено</th><th>Восстановлено</th><th>Аномалии</th></tr></thead>
-      <tbody id="d-runs"></tbody>
-    </table>
+    <!-- Замер нагрузки -->
+    <section class="scenario">
+      <h2>Время ответа под нагрузкой</h2>
+      <p class="muted small">Сервер отправляет себе настоящие одновременные запросы на оплату на отдельном покупателе. Денег у него ровно на половину заказов, поэтому половина запросов должна получить отказ по нехватке средств: это ожидаемо, а не ошибка. Все оплаты одного покупателя проходят через одну строку баланса и встают в очередь, поэтому время растёт примерно линейно.</p>
+      <div class="toolbar">
+        <fieldset class="seg">
+          <legend>Набор</legend>
+          <label><input type="radio" name="lt-preset" value="quick" checked> Быстрый: до 50</label>
+          <label><input type="radio" name="lt-preset" value="extended"> Расширенный: до 200</label>
+        </fieldset>
+        <button type="button" id="lt-run">Запустить замер</button>
+      </div>
+      <p id="lt-progress" class="progress small" hidden></p>
+      <p id="lt-error" class="result-line err" hidden></p>
+      <div id="lt-out" class="lt-out" hidden>
+        <div id="chart" class="chart"></div>
+        <dl id="lt-stats" class="stats"></dl>
+      </div>
+      <details id="lt-table-wrap" hidden>
+        <summary>Таблица значений</summary>
+        <table>
+          <thead><tr><th class="num">Параллельно</th><th class="num">p50, мс</th><th class="num">p95, мс</th><th class="num">max, мс</th><th class="num">Принято</th><th class="num">Отказ: нет средств</th><th class="num">Неожиданные ошибки</th><th>Баланс сошёлся</th></tr></thead>
+          <tbody id="load-body"></tbody>
+        </table>
+      </details>
+    </section>
 
-    <h2 class="section">3. Журнал вебхуков</h2>
-    <table>
-      <thead><tr><th>Получен</th><th>Платёж</th><th>Событие</th><th>Подпись</th><th>Результат</th></tr></thead>
-      <tbody id="d-webhooks"></tbody>
-    </table>
+    <!-- Диагностика -->
+    <details class="diag">
+      <summary>Диагностика</summary>
 
-    <h2 class="section">4. Две оплаты по $80 одновременно</h2>
-    <p class="muted small">На отдельном тестовом покупателе: баланс $100, два заказа по $80, обе оплаты уходят из браузера параллельно. Ожидается: одна принята, вторая отклонена, остаток $20. Ваш баланс и заказы не меняются.</p>
-    <button type="button" id="d-race">Запустить проверку</button>
-    <div id="d-race-result" class="status" hidden></div>
+      <h3>Сверка</h3>
+      <p class="muted small">Инструмент проверяющего: настоящая сверка по всем покупателям, вне расписания. В сценариях выше она не нужна.</p>
+      <button type="button" id="d-reconcile">Проверить сейчас</button>
+      <div id="d-recon-result" class="status" hidden></div>
+      <table>
+        <thead><tr><th>Запуск</th><th>Как</th><th class="num">Проверено</th><th>Восстановлено</th><th>Аномалии</th></tr></thead>
+        <tbody id="d-runs"></tbody>
+      </table>
 
-    <h2 class="section">5. Время ответа под нагрузкой</h2>
-    <p class="muted small">Сервер шлёт себе настоящие параллельные запросы на оплату на отдельном покупателе и замеряет время ответа на каждом уровне. Все оплаты одного покупателя проходят через одну строку баланса и выстраиваются в очередь, поэтому время растёт примерно линейно: это цена корректного списания. Разные покупатели друг друга не ждут. Нагрузка с одной машины: цифры показывают форму зависимости, а не предельную пропускную способность. По оси X уровни идут равными шагами, шкала не линейная.</p>
-    <div class="toolbar">
-      <label>Уровни параллельности <input id="d-levels" type="text" value="1,10,25,50,100,200"></label>
-      <button type="button" id="d-load">Запустить замер</button>
-    </div>
-    <div id="d-load-result" class="status" hidden></div>
-    <div id="chart" class="chart" hidden></div>
-    <table id="load-table" hidden>
-      <thead><tr><th class="num">Параллельно</th><th class="num">p50, мс</th><th class="num">p95, мс</th><th class="num">max, мс</th><th class="num">Принято</th><th class="num">Отклонено</th><th class="num">Ошибки</th><th>Баланс сошёлся</th></tr></thead>
-      <tbody id="load-body"></tbody>
-    </table>
+      <h3>Платежи покупателя у оператора и в магазине</h3>
+      <p class="muted small">Ручное управление моком для заявок покупателя: выберите заявку и завершите её у оператора с нужной судьбой вебхука.</p>
+      <table>
+        <thead><tr><th></th><th>Заявка</th><th>Платёж у оператора</th><th class="num">Сумма</th><th>У оператора</th><th>В магазине</th><th>Зачислено</th></tr></thead>
+        <tbody id="d-payments"></tbody>
+      </table>
+      <div class="toolbar">
+        <span id="d-selected" class="muted small">Заявка не выбрана</span>
+        <label>Исход
+          <select id="d-outcome"><option value="succeeded">успех</option><option value="failed">отказ</option></select>
+        </label>
+        <label>Вебхук
+          <select id="d-webhook">
+            <option value="deliver">доставить сразу</option>
+            <option value="drop">потерять</option>
+            <option value="delay">задержать на 30 с</option>
+            <option value="duplicate">доставить дважды</option>
+          </select>
+        </label>
+        <button type="button" id="d-complete" disabled>Завершить у оператора</button>
+        <button type="button" id="d-redeliver" disabled>Прислать вебхук повторно</button>
+      </div>
+      <div id="d-pay-result" class="status" hidden></div>
 
-    <h2 class="section">6. Сброс</h2>
-    <p class="muted small">Стирает все данные и возвращает демо-состояние: баланс $100, заказы не оплачены.</p>
-    <button type="button" id="d-reset" class="danger">Сбросить все данные</button>
+      <details class="tech">
+        <summary>Технические детали: журнал вебхуков</summary>
+        <table>
+          <thead><tr><th>Получен</th><th>Платёж</th><th>Событие</th><th>Подпись</th><th>Результат обработки</th></tr></thead>
+          <tbody id="d-webhooks"></tbody>
+        </table>
+      </details>
+
+      <h3>Сброс</h3>
+      <p class="muted small">Стирает все данные и возвращает демо-состояние: баланс $100, заказы не оплачены.</p>
+      <button type="button" id="d-reset" class="danger">Сбросить все данные</button>
+    </details>
   </main>
 
   <!-- ============ Форма мок-оператора ============ -->
