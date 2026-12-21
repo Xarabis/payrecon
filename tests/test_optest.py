@@ -169,6 +169,27 @@ async def test_durations_reported_for_purchases(client):
     assert 0 < s["submit_duration_ms"] <= s["complete_duration_ms"]
 
 
+async def test_latency_split_with_and_without_faults(client):
+    """p50/p95 are also reported separately for operations that hit a failure and those that
+    did not: a webhook delayed by 2 s must show up only in the faulty group."""
+    r = await client.post("/api/optest/runs", json={
+        "mode": "topups", "topups": 10, "concurrency": 10,
+        "faults": {"topup": {"webhook_delay": 50, "delay_seconds": 2}}})
+    s = (await _wait(client, r.json()["run_id"]))["summary"]
+    clean, faulty = s["latency_no_fault"], s["latency_with_fault"]
+    assert clean["count"] == 5 and faulty["count"] == 5, s
+    assert clean["topup"]["count"] == 5 and clean["purchase"]["count"] == 0 and clean["purchase"]["p50_ms"] is None
+    assert faulty["p50_ms"] >= 2000 and faulty["topup"]["p50_ms"] == faulty["p50_ms"]
+    assert clean["p95_ms"] < 2000 <= faulty["p50_ms"]
+    assert s["p50_ms"] is not None and s["p95_ms"] >= 2000  # the overall numbers still mix both
+
+    r = await client.post("/api/optest/runs", json={
+        "mode": "purchases", "purchases": 20, "concurrency": 5,
+        "faults": {"purchase": {"transient_before_debit": 25, "lost_response_after_debit": 25}}})
+    s = (await _wait(client, r.json()["run_id"]))["summary"]
+    assert s["latency_no_fault"]["purchase"]["count"] == 10 and s["latency_with_fault"]["purchase"]["count"] == 10, s
+
+
 async def test_slot_does_not_wait_for_a_slow_normal_webhook(app, client):
     """No faults, but the shop takes 1 s to process each webhook. With concurrency 1 the
     three top-ups must all be submitted before the first webhook is processed."""

@@ -183,6 +183,19 @@ def _pct(values: list[float], p: float) -> float | None:
     return round(s[max(0, -(-len(s) * p // 100) - 1)], 1)
 
 
+def _latency(ops: list[dict]) -> dict:
+    """Count, p50 and p95 over finished operations, overall and per kind. The clock runs from
+    taking a concurrency slot to the final state, retries and waiting for a credit included."""
+    def stats(xs: list[dict]) -> dict:
+        lat = [o["latency_ms"] for o in xs if o.get("latency_ms") is not None]
+        return {"count": len(lat), "p50_ms": _pct(lat, 50), "p95_ms": _pct(lat, 95)}
+
+    out = stats(ops)
+    for k in ("purchase", "topup"):
+        out[k] = stats([o for o in ops if o["kind"] == k])
+    return out
+
+
 class RunBusy(Exception):
     def __init__(self, run_id: str):
         self.run_id = run_id
@@ -288,6 +301,10 @@ class OpTestRun:
             "p50_ms": _pct(lat, 50),
             "p95_ms": _pct(lat, 95),
             "latency_by_kind": by_kind,
+            # The same percentiles split by whether a failure actually happened to the
+            # operation (had_fault): planned faults that fired and unplanned ones alike.
+            "latency_no_fault": _latency([o for o in ops if not o["had_fault"]]),
+            "latency_with_fault": _latency([o for o in ops if o["had_fault"]]),
             "sending_started_at": self.sending_started_at,
             "all_submitted_at": self.all_submitted_at,
             "last_completed_at": self.last_completed_at if self.finished_at else None,
