@@ -347,6 +347,12 @@ class OpTestIn(BaseModel):
     fault_pins: dict[StrictStr, list[StrictInt]] = Field(default_factory=dict)
 
 
+def _server_now() -> str:
+    from app.shop.optest import _now
+
+    return _now()
+
+
 def _optest(request: Request):
     return request.app.state.optest
 
@@ -409,7 +415,9 @@ async def optest_events(run_id: str, request: Request, after: int = 0, limit: in
     events = run.events[max(0, after): max(0, after) + limit]
     return {"run_id": run.run_id, "events": events, "next_after": events[-1]["seq"] if events else after,
             "has_more": len(run.events) > max(0, after) + len(events),
-            "status": run.status, "phase": run.phase, "counters": run.counters(), "summary": run.summary()}
+            "status": run.status, "phase": run.phase, "counters": run.counters(), "summary": run.summary(),
+            # Server clock when the response was built: lets a browser estimate its clock offset.
+            "server_now": _server_now()}
 
 
 @router.get("/optest/runs/{run_id}/timeline")
@@ -420,7 +428,7 @@ async def optest_timeline(run_id: str, request: Request, max_points: int = 5000)
     run, err = _run_or_404(request, run_id)
     if err:
         return err
-    return run.timeline_view(max(10, min(max_points, 50_000)))
+    return run.timeline_view(max(10, min(max_points, 50_000))) | {"server_now": _server_now()}
 
 
 @router.get("/optest/runs/{run_id}/chains")

@@ -81,6 +81,10 @@ async def test_request_times_db_times_and_timeline(client):
                and e["result"] == "запрос оплаты отправлен")
 
     tl = (await client.get(f"/api/optest/runs/{run['run_id']}/timeline")).json()
+    page = (await client.get(f"/api/optest/runs/{run['run_id']}/events?after=0&limit=1")).json()
+    last_final = max(T(o["finished_at"]) for o in ops)
+    assert T(tl["server_now"]) >= last_final and T(page["server_now"]) >= T(tl["server_now"])
+    assert page["server_now"].endswith("+00:00") and len(page["server_now"].split(".")[1]) == 12  # µs + offset
     assert tl["concurrency"] == 10 and tl["sending_started_at"] == run["summary"]["sending_started_at"]
     inflight = tl["inflight"]
     assert max(p["n"] for p in inflight) == tl["max_inflight"] == 10 and inflight[-1]["n"] == 0
