@@ -43,7 +43,7 @@ async def test_plan_counts_are_exact(client):
 @pytest.mark.parametrize("body,needle", [
     ({"mode": "purchases", "purchases": 10, "concurrency": 5,
       "faults": {"purchase": {"transient_before_debit": 60, "lost_response_after_debit": 50}}}, "больше 100"),
-    ({"mode": "mixed", "purchases": 3000, "topups": 2001, "concurrency": 10}, "максимум 5000"),
+    ({"mode": "mixed", "purchases": 3753, "topups": 1251, "concurrency": 10}, "максимум 5000"),  # 1251 chains
     ({"mode": "purchases", "purchases": 1000, "concurrency": 501}, "concurrency"),
     ({"mode": "purchases", "purchases": 10, "concurrency": 11}, "больше числа операций"),
     ({"mode": "topups", "topups": 0, "concurrency": 1}, "хотя бы одна"),

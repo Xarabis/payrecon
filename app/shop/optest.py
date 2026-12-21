@@ -37,6 +37,15 @@ log = logging.getLogger("optest")
 
 PURCHASE_CENTS = 1_00
 TOPUP_CENTS = 5_00
+# Mixed mode = customer chains, each on its own wallet:
+# $100 -> pay order A $80 (20 left) -> order B $80 is rejected -> top up $60 -> wait for
+# the credit -> pay order B. Ends with both orders paid and balance 0.
+CHAIN_INITIAL_CENTS = 100_00
+CHAIN_ORDER_CENTS = 80_00
+CHAIN_TOPUP_CENTS = 60_00
+CHAIN_STEPS = ("pay_first", "pay_second_rejected", "topup", "pay_second")
+CHAIN_EXPECTED_LEDGER = [-CHAIN_ORDER_CENTS, CHAIN_TOPUP_CENTS, -CHAIN_ORDER_CENTS]
+CHAIN_SETUP_CONCURRENCY = 20
 MAX_TOTAL = 5000
 MAX_CONCURRENCY = 500
 MAX_INITIAL_BALANCE = 10_000_00
@@ -47,6 +56,7 @@ PURCHASE_FAULTS = ("transient_before_debit", "lost_response_after_debit")
 TOPUP_FAULTS = ("webhook_lost", "webhook_delay", "webhook_duplicate")
 WEBHOOK_MODE = {None: "deliver", "webhook_lost": "drop", "webhook_delay": "delay", "webhook_duplicate": "duplicate"}
 FINAL_STATES = ("done", "not_recovered", "rejected")
+CHAIN_STATUSES = ("queued", "setup", "running", "waiting_credit", "done", "stopped", "failed")
 STATES = ("sent", "processing", "done", "fault", "recovering", "not_recovered", "rejected")
 
 
@@ -83,6 +93,17 @@ def build_plan(req: dict, reconcile_interval: int) -> tuple[dict | None, list[st
     for name, v in (("purchases", purchases), ("topups", topups)):
         if v < 0:
             reasons.append(f"{name} не может быть отрицательным")
+    warnings = []
+    chains = None
+    if mode == "mixed":
+        # One chain = 3 purchase operations (pay A, B rejected, pay B) + 1 top-up.
+        chains = max(0, min(topups, purchases // 3))
+        if chains < 1:
+            reasons.append("смешанный режим: на одного покупателя нужно 3 покупки и 1 пополнение (минимум 3 и 1)")
+        elif (purchases, topups) != (3 * chains, chains):
+            warnings.append(f"смешанный режим: {chains} покупателей, по 3 покупки и 1 пополнению на каждого; "
+                            f"используется {3 * chains} покупок и {chains} пополнений из {purchases} и {topups}")
+        purchases, topups = 3 * chains, chains
     total = purchases + topups
     if total < 1:
         reasons.append("нужна хотя бы одна операция выбранного типа")
@@ -103,7 +124,9 @@ def build_plan(req: dict, reconcile_interval: int) -> tuple[dict | None, list[st
     if not 0 <= delay_seconds <= 60:
         reasons.append("delay_seconds: допустимо от 0 до 60")
     initial = req.get("initial_balance_cents")
-    if initial is None:
+    if mode == "mixed":
+        initial = CHAIN_INITIAL_CENTS  # per wallet; fixed by the scenario
+    elif initial is None:
         initial = purchases * PURCHASE_CENTS
     if not 0 <= initial <= MAX_INITIAL_BALANCE:
         reasons.append(f"initial_balance_cents: допустимо от 0 до {MAX_INITIAL_BALANCE}")
@@ -111,30 +134,41 @@ def build_plan(req: dict, reconcile_interval: int) -> tuple[dict | None, list[st
         return None, reasons
 
     purchase_counts = split_counts(purchases, [(f, pf.get(f, 0)) for f in PURCHASE_FAULTS])
+    if mode == "mixed" and purchase_counts["lost_response_after_debit"] > 2 * chains:
+        # A lost response only exists where money was debited: steps 1 and 4 of each chain.
+        return None, [f"lost_response_after_debit: {purchase_counts['lost_response_after_debit']} операций, "
+                      f"а списаний в цепочках только {2 * chains} (не больше 66%)"]
     topup_counts = split_counts(topups, [(f, tf.get(f, 0)) for f in TOPUP_FAULTS])
     recovery_timeout = req.get("recovery_timeout_seconds")
     if recovery_timeout is None:
         # Generous on purpose: under heavy load a scheduled run itself takes a while.
         recovery_timeout = delay_seconds + (3 * reconcile_interval + 60 if reconcile_interval else 15)
-    warnings = []
     if topup_counts["webhook_lost"] and not reconcile_interval:
         warnings.append("плановая сверка выключена: потерянные вебхуки не восстановятся")
-    if mode == "mixed" and initial < purchases * PURCHASE_CENTS:
-        warnings.append("начального баланса не хватает на все покупки: часть может получить штатный отказ")
+    if mode == "mixed" and req.get("initial_balance_cents") is not None:
+        warnings.append("смешанный режим: initial_balance_cents не используется, у каждого покупателя $100")
     return {
         "mode": mode,
         "purchases": purchases,
         "topups": topups,
         "total": total,
         "concurrency": concurrency,
-        "purchase_amount_cents": PURCHASE_CENTS,
-        "topup_amount_cents": TOPUP_CENTS,
+        "purchase_amount_cents": CHAIN_ORDER_CENTS if mode == "mixed" else PURCHASE_CENTS,
+        "topup_amount_cents": CHAIN_TOPUP_CENTS if mode == "mixed" else TOPUP_CENTS,
         "initial_balance_cents": initial,
+        "chains": chains,
+        "chain": {"initial_balance_cents": CHAIN_INITIAL_CENTS, "order_cents": CHAIN_ORDER_CENTS,
+                  "topup_cents": CHAIN_TOPUP_CENTS, "steps": list(CHAIN_STEPS),
+                  "expected_ledger_cents": CHAIN_EXPECTED_LEDGER,
+                  "description": "у покупателя $100 -> купил первый заказ за $80 -> второй за $80 отклонён "
+                                 "(не хватает денег) -> пополнил на $60 -> дождался зачисления -> оплатил второй заказ; "
+                                 "в конце оба заказа оплачены, баланс 0"} if mode == "mixed" else None,
         "faults": {"purchase": purchase_counts, "topup": topup_counts},
         "delay_seconds": delay_seconds,
         "reconcile_interval_seconds": reconcile_interval,
         "recovery_timeout_seconds": recovery_timeout,
-        "expected_rejections": max(0, purchases - initial // PURCHASE_CENTS) if mode == "purchases" else None,
+        "expected_rejections": (max(0, purchases - initial // PURCHASE_CENTS) if mode == "purchases"
+                                else chains if mode == "mixed" else None),
         "seed": req.get("seed", 1),
         "warnings": warnings,
     }, []
@@ -162,7 +196,11 @@ class OpTestRun:
         self.started_at = _now()
         self.finished_at: str | None = None
         self.error: str | None = None
-        self.customer_id = new_id("cust_op")
+        self.mixed = plan["mode"] == "mixed"
+        # Single-wallet modes use one customer; mixed mode gives every chain its own wallet.
+        self.customer_id = None if self.mixed else new_id("cust_op")
+        self.chains: dict[str, dict] = {}
+        self._final_evt: dict[str, asyncio.Event] = {}
         self.events: list[dict] = []
         self.seq = 0
         self.ops: dict[str, dict] = {}
@@ -194,9 +232,13 @@ class OpTestRun:
             now = time.perf_counter()
             op["latency_ms"] = round((now - self._t0[op["op_id"]]) * 1000, 1)
             self.t_last_final, self.last_completed_at = now, op["finished_at"]
+            evt = self._final_evt.get(op["op_id"])
+            if evt:
+                evt.set()
         self.seq += 1
         self.events.append({
             "seq": self.seq, "ts": _now(), "op_id": op["op_id"], "kind": op["kind"],
+            "customer_id": op["customer_id"], "chain_id": op["chain_id"], "step": op["step"],
             "amount_cents": op["amount_cents"], "fault": op["fault"], "state": state,
             "result": op.get("result"), "credited_via": op.get("credited_via"),
         })
@@ -208,6 +250,13 @@ class OpTestRun:
         c["planned"] = self.plan["total"]
         c["sent_total"] = len(self.ops)
         c["not_sent"] = self.plan["total"] - len(self.ops)
+        if self.mixed:
+            ch = {k: 0 for k in CHAIN_STATUSES}
+            for chain in self.chains.values():
+                ch[chain["status"]] += 1
+            ch["planned"] = self.plan["chains"]
+            c["chains"] = ch
+            c["wallets_active"] = sum(1 for x in self.chains.values() if x["status"] in ("running", "waiting_credit"))
         return c
 
     def summary(self) -> dict:
@@ -240,6 +289,18 @@ class OpTestRun:
             "double_charges": None, "double_credits": None, "balance_ok": None, "ledger_ok": None,
             "balance_cents": None, "expected_balance_cents": None,
         }
+        if self.mixed:
+            started = [x for x in self.chains.values() if x["op_ids"]]
+            s.update({
+                "chains_planned": self.plan["chains"],
+                # Wallets that really took part: at least one operation was sent for them.
+                "wallets_used": len({x["customer_id"] for x in started}),
+                "chains_completed": sum(1 for x in self.chains.values() if x["status"] == "done"),
+                "chains_stopped": sum(1 for x in self.chains.values() if x["status"] == "stopped"),
+                "chains_failed": sum(1 for x in self.chains.values() if x["status"] == "failed"),
+                # From the database at the end: balance 0 and ledger exactly -80, +60, -80.
+                "chains_ok": None, "chains_mismatch": None, "chains_mismatch_ids": None,
+            })
         if self.final:
             s.update(self.final)
         return s
@@ -248,6 +309,10 @@ class OpTestRun:
         if t is None or self.t_send_start is None:
             return None
         return round((t - self.t_send_start) * 1000, 1)
+
+    def chain_view(self, chain: dict) -> dict:
+        return {k: chain[k] for k in ("chain_id", "customer_id", "status", "step", "reason", "op_ids",
+                                      "order_ids", "ledger_cents", "balance_cents", "ok")}
 
     def view(self) -> dict:
         return {"run_id": self.run_id, "status": self.status, "phase": self.phase, "customer_id": self.customer_id,
@@ -259,21 +324,10 @@ class OpTestRun:
     async def execute(self, http: httpx.AsyncClient, base_url: str) -> None:
         self.http, self.base = http, base_url
         try:
-            await self._setup()
-            self.phase = "Операции отправляются"
-            watcher = asyncio.create_task(self._watch())
-            sem = asyncio.Semaphore(self.plan["concurrency"])
-            tasks = []
-            self.t_send_start, self.sending_started_at = time.perf_counter(), _now()
-            for spec in self.sequence:
-                await sem.acquire()
-                if self.stop_requested:
-                    sem.release()
-                    break
-                op = self._new_op(spec)
-                tasks.append(asyncio.create_task(self._run_op(op, sem)))
-            self.phase = "Досчитываю отправленные операции"
-            await asyncio.gather(*tasks)
+            if self.mixed:
+                watcher = await self._run_chains()
+            else:
+                watcher = await self._run_single_wallet()
             # "All submitted" = the last API response, not the moment gather() returned:
             # every op's final state is recorded after its own last response, so this can
             # never come later than "last completed".
@@ -285,7 +339,8 @@ class OpTestRun:
             self.phase = "Проверяю баланс и журнал"
             await self._recheck_not_recovered()
             self.final = await self._verify()
-            self.status = "stopped" if self.stop_requested and len(self.ops) < self.plan["total"] else "done"
+            self.status = ("stopped" if self.stop_requested and (len(self.ops) < self.plan["total"]
+                           or any(c["status"] == "stopped" for c in self.chains.values())) else "done")
             self.phase = "Остановлено" if self.status == "stopped" else "Готово"
         except Exception as exc:
             log.exception("operations test %s failed", self.run_id)
@@ -293,6 +348,139 @@ class OpTestRun:
         finally:
             self.launch_done = True
             self.finished_at = _now()
+
+    async def _run_single_wallet(self) -> asyncio.Task:
+        await self._setup()
+        self.phase = "Операции отправляются"
+        watcher = asyncio.create_task(self._watch())
+        sem = asyncio.Semaphore(self.plan["concurrency"])
+        tasks = []
+        self.t_send_start, self.sending_started_at = time.perf_counter(), _now()
+        for kind, idx, fault in self.sequence:
+            await sem.acquire()
+            if self.stop_requested:
+                sem.release()
+                break
+            op = self._new_op(kind, fault, self.customer_id,
+                              PURCHASE_CENTS if kind == "purchase" else TOPUP_CENTS,
+                              order_id=self.order_ids[idx] if kind == "purchase" else None, index=idx)
+            tasks.append(asyncio.create_task(self._run_op(op, sem)))
+        self.phase = "Досчитываю отправленные операции"
+        await asyncio.gather(*tasks)
+        return watcher
+
+    # ---------- mixed mode: customer chains on separate wallets ----------
+
+    async def _run_chains(self) -> asyncio.Task:
+        plan = self.plan
+        n = plan["chains"]
+        rnd = random.Random(plan["seed"])
+        pf, tf = plan["faults"]["purchase"], plan["faults"]["topup"]
+        # Purchase faults go to the step where they make sense: a lost response only
+        # exists after a debit (steps pay_first / pay_second); a transient error can hit
+        # any purchase step, including the expected rejection.
+        debit = [(i, "pay_first") for i in range(n)] + [(i, "pay_second") for i in range(n)]
+        rnd.shuffle(debit)
+        lost = debit[: pf["lost_response_after_debit"]]
+        rest = debit[pf["lost_response_after_debit"]:] + [(i, "pay_second_rejected") for i in range(n)]
+        rnd.shuffle(rest)
+        transient = rest[: pf["transient_before_debit"]]
+        pfaults = {k: "lost_response_after_debit" for k in lost}
+        pfaults.update({k: "transient_before_debit" for k in transient})
+        t_labels = [f for f in TOPUP_FAULTS for _ in range(tf[f])] + [None] * tf["none"]
+        rnd.shuffle(t_labels)
+
+        prefix = new_id("cust_op")
+        for i in range(n):
+            cid = f"{prefix}_{i + 1:04d}"
+            chain_id = f"chain_{i + 1:04d}"
+            self.chains[chain_id] = {
+                "chain_id": chain_id, "customer_id": cid, "index": i, "status": "queued", "step": None,
+                "reason": None, "op_ids": [], "order_ids": [f"{cid}_a", f"{cid}_b"],
+                "faults": {step: pfaults.get((i, step)) for step in ("pay_first", "pay_second_rejected", "pay_second")}
+                | {"topup": t_labels[i]},
+                "ledger_cents": None, "balance_cents": None, "ok": None,
+            }
+        self.sem = asyncio.Semaphore(plan["concurrency"])
+        self.setup_sem = asyncio.Semaphore(CHAIN_SETUP_CONCURRENCY)
+        self.phase = "Покупатели проходят цепочку"
+        watcher = asyncio.create_task(self._watch())
+        self.t_send_start, self.sending_started_at = time.perf_counter(), _now()
+        await asyncio.gather(*[self._chain(c) for c in self.chains.values()])
+        return watcher
+
+    async def _chain(self, ch: dict) -> None:
+        try:
+            async with self.setup_sem:
+                if self.stop_requested:
+                    ch["status"] = "stopped"
+                    return
+                ch["status"] = "setup"
+                shop = self.app.state.shop
+                await shop.ensure_customer(ch["customer_id"])
+                for oid, title in zip(ch["order_ids"], ("Первый заказ", "Второй заказ")):
+                    await shop.create_order(ch["customer_id"], title, CHAIN_ORDER_CENTS, order_id=oid)
+                await fund_customer(self.app, ch["customer_id"], CHAIN_INITIAL_CENTS)
+            ch["status"] = "running"
+            a, b = ch["order_ids"]
+
+            op = await self._chain_step(ch, "pay_first", "purchase", CHAIN_ORDER_CENTS, a)
+            if op is None or not self._expect(ch, op, "done"):
+                return
+            op = await self._chain_step(ch, "pay_second_rejected", "purchase", CHAIN_ORDER_CENTS, b)
+            if op is None or not self._expect(ch, op, "rejected"):
+                return
+            op = await self._chain_step(ch, "topup", "topup", CHAIN_TOPUP_CENTS, None)
+            if op is None:
+                return
+            if op["state"] not in FINAL_STATES:
+                # Outside the concurrency slot: other customers keep buying meanwhile.
+                ch["status"] = "waiting_credit"
+                await self._final_evt[op["op_id"]].wait()
+                ch["status"] = "running"
+            if not self._expect(ch, op, "done"):
+                return
+            op = await self._chain_step(ch, "pay_second", "purchase", CHAIN_ORDER_CENTS, b)
+            if op is None or not self._expect(ch, op, "done"):
+                return
+            ch["status"], ch["step"] = "done", None
+        except Exception as exc:
+            log.exception("chain %s crashed", ch["chain_id"])
+            ch["status"], ch["reason"] = "failed", f"ошибка раннера: {type(exc).__name__}"
+
+    def _expect(self, ch: dict, op: dict, state: str) -> bool:
+        if op["state"] == state:
+            return True
+        ch["status"] = "failed"
+        ch["reason"] = f"шаг {op['step']}: ожидалось {state}, получено {op['state']} ({op.get('result')})"
+        return False
+
+    async def _chain_step(self, ch: dict, step: str, kind: str, amount: int, order_id: str | None) -> dict | None:
+        """Run one chain step holding a concurrency slot only for its API calls."""
+        if self.stop_requested:
+            ch["status"] = "stopped"
+            return None
+        await self.sem.acquire()
+        try:
+            if self.stop_requested:
+                ch["status"] = "stopped"
+                return None
+            ch["step"] = step
+            op = self._new_op(kind, ch["faults"][step], ch["customer_id"], amount, order_id=order_id,
+                              chain_id=ch["chain_id"], step=step)
+            ch["op_ids"].append(op["op_id"])
+            self._final_evt[op["op_id"]] = asyncio.Event()
+            try:
+                if kind == "purchase":
+                    await self._purchase(op)
+                else:
+                    await self._topup(op)
+            except Exception as exc:
+                log.exception("op %s crashed", op["op_id"])
+                self.emit(op, "not_recovered", f"ошибка раннера: {type(exc).__name__}")
+            return op
+        finally:
+            self.sem.release()
 
     async def _setup(self) -> None:
         app, plan = self.app, self.plan
@@ -321,18 +509,17 @@ class OpTestRun:
         t_labels = [f for f in TOPUP_FAULTS for _ in range(tf[f])] + [None] * tf["none"]
         rnd.shuffle(p_labels)
         rnd.shuffle(t_labels)
-        seq = [("purchase", i, f) for i, f in enumerate(p_labels)] + [("topup", i, f) for i, f in enumerate(t_labels)]
-        if plan["mode"] == "mixed":
-            rnd.shuffle(seq)
-        self.sequence = seq
+        self.sequence = [("purchase", i, f) for i, f in enumerate(p_labels)] + [
+            ("topup", i, f) for i, f in enumerate(t_labels)]
 
-    def _new_op(self, spec) -> dict:
-        kind, idx, fault = spec
+    def _new_op(self, kind: str, fault: str | None, customer_id: str, amount: int, *, order_id: str | None = None,
+                index: int | None = None, chain_id: str | None = None, step: str | None = None) -> dict:
         op_id = f"op_{len(self.ops) + 1:05d}"
-        op = {"op_id": op_id, "kind": kind, "index": idx, "fault": fault, "had_fault": False,
-              "amount_cents": PURCHASE_CENTS if kind == "purchase" else TOPUP_CENTS,
+        op = {"op_id": op_id, "kind": kind, "index": index, "fault": fault, "had_fault": False,
+              "customer_id": customer_id, "chain_id": chain_id, "step": step,
+              "amount_cents": amount,
               "state": "sent", "result": None, "credited_via": None, "attempts": 0,
-              "order_id": self.order_ids[idx] if kind == "purchase" else None,
+              "order_id": order_id,
               "topup_id": None, "operator_payment_id": None,
               "sent_at": _now(), "finished_at": None, "latency_ms": None}
         self.ops[op_id] = op
@@ -372,7 +559,7 @@ class OpTestRun:
         last = ""
         while op["attempts"] < MAX_ATTEMPTS:
             op["attempts"] += 1
-            code, body = await self._post(f"/api/orders/{op['order_id']}/pay", {"customer_id": self.customer_id},
+            code, body = await self._post(f"/api/orders/{op['order_id']}/pay", {"customer_id": op["customer_id"]},
                                           headers)
             if code == 200:
                 if body.get("replayed"):
@@ -405,7 +592,7 @@ class OpTestRun:
         body: dict = {}
         for attempt in range(1, MAX_ATTEMPTS + 1):
             op["attempts"] = attempt
-            code, body = await self._post("/api/topups", {"customer_id": self.customer_id,
+            code, body = await self._post("/api/topups", {"customer_id": op["customer_id"],
                                                           "amount_cents": op["amount_cents"]}, headers)
             if code == 200:
                 break
@@ -509,66 +696,125 @@ class OpTestRun:
             op["recovered_late"] = True
             self.emit(op, "done", "восстановлено позже срока ожидания")
 
+    def _wallets(self) -> list[str]:
+        if not self.mixed:
+            return [self.customer_id]
+        return [c["customer_id"] for c in self.chains.values() if c["status"] != "queued"]
+
     async def _verify(self) -> dict:
-        cid = self.customer_id
+        cids = self._wallets()
         async with self.app.state.engine.connect() as conn:
-            balance = (await conn.execute(text("SELECT balance_cents FROM customers WHERE id = :c"), {"c": cid})).scalar_one()
+            per = (
+                await conn.execute(
+                    text(
+                        """
+                        SELECT c.id, c.balance_cents,
+                               (SELECT COALESCE(sum(amount_cents), 0) FROM ledger_entries l WHERE l.customer_id = c.id)
+                                   AS ledger_sum,
+                               (SELECT COALESCE(sum(amount_cents), 0) FROM topups t WHERE t.customer_id = c.id AND t.credited)
+                                   AS credited_sum,
+                               (SELECT COALESCE(sum(amount_cents), 0) FROM orders o WHERE o.customer_id = c.id
+                                   AND o.status = 'paid') AS paid_sum
+                          FROM customers c WHERE c.id = ANY(:c)
+                        """
+                    ),
+                    {"c": cids},
+                )
+            ).all()
             led = (
                 await conn.execute(
                     text(
-                        "SELECT kind, count(*) AS n, count(DISTINCT ref_id) AS d, COALESCE(sum(amount_cents), 0) AS s "
-                        "FROM ledger_entries WHERE customer_id = :c GROUP BY kind"
+                        "SELECT kind, count(*) AS n, count(DISTINCT ref_id) AS d "
+                        "FROM ledger_entries WHERE customer_id = ANY(:c) GROUP BY kind"
                     ),
-                    {"c": cid},
+                    {"c": cids},
                 )
             ).all()
-            paid_orders, paid_sum = (
+            paid_orders = (
                 await conn.execute(
-                    text("SELECT count(*), COALESCE(sum(amount_cents), 0) FROM orders WHERE customer_id = :c AND status = 'paid'"),
-                    {"c": cid},
+                    text("SELECT count(*) FROM orders WHERE customer_id = ANY(:c) AND status = 'paid'"), {"c": cids}
                 )
-            ).one()
-            credited, credited_sum = (
+            ).scalar_one()
+            credited = (
                 await conn.execute(
-                    text("SELECT count(*), COALESCE(sum(amount_cents), 0) FROM topups WHERE customer_id = :c AND credited"),
-                    {"c": cid},
+                    text("SELECT count(*) FROM topups WHERE customer_id = ANY(:c) AND credited"), {"c": cids}
                 )
-            ).one()
+            ).scalar_one()
             via = dict(
                 (
                     await conn.execute(
-                        text("SELECT credited_via, count(*) FROM topups WHERE customer_id = :c AND credited "
+                        text("SELECT credited_via, count(*) FROM topups WHERE customer_id = ANY(:c) AND credited "
                              "AND idempotency_key LIKE :k GROUP BY credited_via"),
-                        {"c": cid, "k": f"{self.run_id}:%"},
+                        {"c": cids, "k": f"{self.run_id}:%"},
                     )
                 ).all()
             )
+            chain_ledgers = {}
+            if self.mixed:
+                # Per wallet, the run's own movements (the $100 funding top-up has no
+                # idempotency key and is excluded): expected exactly -80, +60, -80.
+                chain_ledgers = dict(
+                    (
+                        await conn.execute(
+                            text(
+                                """
+                                SELECT l.customer_id, array_agg(l.amount_cents ORDER BY l.id)
+                                  FROM ledger_entries l
+                                  LEFT JOIN topups t ON l.kind = 'topup' AND t.id = l.ref_id
+                                 WHERE l.customer_id = ANY(:c)
+                                   AND NOT (l.kind = 'topup' AND t.idempotency_key IS NULL)
+                                 GROUP BY l.customer_id
+                                """
+                            ),
+                            {"c": cids},
+                        )
+                    ).all()
+                )
         by_kind = {r.kind: r for r in led}
         pay = by_kind.get("order_payment")
         top = by_kind.get("topup")
         double_charges = (pay.n - pay.d) if pay else 0
         double_credits = (top.n - top.d) if top else 0
-        ledger_sum = (pay.s if pay else 0) + (top.s if top else 0)
+        balance = sum(r.balance_cents for r in per)
+        # Starting balances came from funding top-ups, so credited top-ups include them.
+        expected = sum(r.credited_sum - r.paid_sum for r in per)
+        balance_ok = all(r.balance_cents == r.credited_sum - r.paid_sum and r.balance_cents >= 0 for r in per)
         done_purchases = sum(1 for o in self.ops.values() if o["kind"] == "purchase" and o["state"] == "done")
-        # Starting balance came from one funding top-up, so credited top-ups include it.
-        expected = credited_sum - paid_sum
         ledger_ok = (
             double_charges == 0 and double_credits == 0
             and (pay.n if pay else 0) == paid_orders == done_purchases
             and (top.n if top else 0) == credited
-            and ledger_sum == balance
+            and all(r.ledger_sum == r.balance_cents for r in per)
         )
-        return {
+        out = {
             "double_charges": double_charges,
             "double_credits": double_credits,
             "balance_cents": balance,
             "expected_balance_cents": expected,
-            "balance_ok": balance == expected and balance >= 0,
+            "balance_ok": balance_ok,
             "ledger_ok": ledger_ok,
             # Final truth from the database (a late webhook may land after the watcher saw a credit).
             "credited_by_webhook": via.get("webhook", 0),
             "credited_by_reconciliation": via.get("reconciliation", 0),
         }
+        if self.mixed:
+            balances = {r.id: r.balance_cents for r in per}
+            mismatch = []
+            for ch in self.chains.values():
+                if ch["status"] == "queued":
+                    continue
+                ch["ledger_cents"] = list(chain_ledgers.get(ch["customer_id"], []))
+                ch["balance_cents"] = balances.get(ch["customer_id"])
+                if ch["status"] == "done":
+                    ch["ok"] = ch["ledger_cents"] == CHAIN_EXPECTED_LEDGER and ch["balance_cents"] == 0
+                    if not ch["ok"]:
+                        mismatch.append(ch["chain_id"])
+            out.update({
+                "chains_ok": sum(1 for c in self.chains.values() if c["ok"]),
+                "chains_mismatch": len(mismatch),
+                "chains_mismatch_ids": mismatch[:50],
+            })
+        return out
 
 
 class OpTestManager:

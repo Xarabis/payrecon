@@ -410,15 +410,33 @@ async def optest_events(run_id: str, request: Request, after: int = 0, limit: in
             "status": run.status, "phase": run.phase, "counters": run.counters(), "summary": run.summary()}
 
 
+@router.get("/optest/runs/{run_id}/chains")
+async def optest_chains(run_id: str, request: Request, status: str | None = None, ok: bool | None = None,
+                        limit: int = 100, offset: int = 0):
+    """Mixed mode: one row per customer chain (wallet) with its current step and, at the
+    end, its ledger (expected -8000, +6000, -8000) and balance (expected 0)."""
+    run, err = _run_or_404(request, run_id)
+    if err:
+        return err
+    items = [run.chain_view(c) for c in run.chains.values()
+             if (status is None or c["status"] == status) and (ok is None or c["ok"] is ok)]
+    limit = max(1, min(limit, 1000))
+    offset = max(0, offset)
+    return {"total": len(items), "items": items[offset: offset + limit]}
+
+
 @router.get("/optest/runs/{run_id}/ops")
 async def optest_ops(run_id: str, request: Request, state: str | None = None, kind: str | None = None,
-                     fault: str | None = None, limit: int = 100, offset: int = 0):
+                     fault: str | None = None, customer_id: str | None = None, chain_id: str | None = None,
+                     limit: int = 100, offset: int = 0):
     run, err = _run_or_404(request, run_id)
     if err:
         return err
     items = [o for o in run.ops.values()
              if (state is None or o["state"] == state) and (kind is None or o["kind"] == kind)
-             and (fault is None or (o["fault"] or "none") == fault)]
+             and (fault is None or (o["fault"] or "none") == fault)
+             and (customer_id is None or o["customer_id"] == customer_id)
+             and (chain_id is None or o["chain_id"] == chain_id)]
     limit = max(1, min(limit, 1000))
     offset = max(0, offset)
     return {"total": len(items), "items": items[offset: offset + limit]}
